@@ -28,7 +28,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, Response, Uploa
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.object_storage import (
@@ -159,7 +159,7 @@ async def auth_middleware(request: Request, call_next):
                 current = identity.Actor(identity.legacy_owner(), legacy=True) if valid_token(token) else await run_in_threadpool(identity.verify, token)
         elif valid_token(request.cookies.get(TOKEN_COOKIE)):
             current = identity.Actor(identity.legacy_owner(), legacy=True)
-        elif pero_token:
+        elif pero_token and not request.cookies.get(identity.SIGNED_OUT_COOKIE):
             current = await run_in_threadpool(identity.verify, pero_token)
         if current:
             if scheme.lower() != "bearer" and not current.legacy and request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -1545,6 +1545,10 @@ def login_page(request: Request):
     next_url = identity.safe_next(request.query_params.get("next", "/"))
     if valid_token(request.cookies.get(TOKEN_COOKIE)):
         return RedirectResponse(next_url, status_code=303)
+    if request.cookies.get(identity.SIGNED_OUT_COOKIE):
+        if request.query_params.get("reauth") == "1":
+            return identity.login(request)
+        return RedirectResponse(f"/signed-out?next={quote(next_url, safe='')}", status_code=303)
     pero_token = request.cookies.get(identity.PERO_COOKIE)
     if pero_token and identity.verify(pero_token):
         return RedirectResponse(next_url, status_code=303)
@@ -1578,12 +1582,18 @@ def logout():
     response = RedirectResponse("/signed-out", status_code=303)
     response.delete_cookie(TOKEN_COOKIE, path="/")
     response.delete_cookie(identity.PERO_COOKIE, path="/")
+    response.set_cookie(identity.SIGNED_OUT_COOKIE, secrets.token_urlsafe(32), path="/", httponly=True,
+                        secure=identity.cookie_secure(), samesite="lax")
     return response
 
 
 @app.get("/signed-out", response_class=HTMLResponse)
 def signed_out(request: Request):
-    return templates.TemplateResponse(request=request, name="signed-out.html")
+    next_url = identity.safe_next(request.query_params.get("next", "/"))
+    return templates.TemplateResponse(
+        request=request, name="signed-out.html",
+        context={"login_url": f"/login?reauth=1&next={quote(next_url, safe='')}"},
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1591,7 +1601,10 @@ def index(request: Request):
     current = identity.actor.get()
     return templates.TemplateResponse(
         request=request, name="index.html",
-        context={"user_id": current.user_id if current and not current.legacy else ""},
+        context={
+            "signed_in_with_pero": bool(current and not current.legacy),
+            "profile": current.profile if current else None,
+        },
     )
 
 
@@ -1674,6 +1687,7 @@ def api_create_project(payload: ProjectCreate):
 def api_delete_project(project_id: str):
     get_project(project_id)
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         identity.require(conn, project_id, "owner")
         pages = [row_to_dict(r) for r in conn.execute("SELECT * FROM pages WHERE project_id = ?", (project_id,)).fetchall()]
         overlays = [
@@ -1734,53 +1748,160 @@ def api_project(project_id: str):
 
 class MemberUpdate(BaseModel):
     permission: str
+    username: str | None = None
+
+
+class MemberTarget(BaseModel):
+    user_id: str
+    username: str | None = None
+    permission: str | None = None
+
+
+class MembersUpdate(BaseModel):
+    users: list[MemberTarget] = Field(min_length=1)
+    permission: str | None = None
+
+
+class UserLookup(BaseModel):
+    username: str
+
+
+class OwnerUpdate(BaseModel):
+    user_id: str
+    username: str
+
+
+def project_owner(conn: sqlite3.Connection, project_id: str) -> str:
+    identity.require(conn, project_id, "owner")
+    row = conn.execute("SELECT owner_user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Project not found")
+    return row["owner_user_id"]
 
 
 @app.get("/api/projects/{project_id}/members")
 def api_members(project_id: str):
     with db() as conn:
-        identity.require(conn, project_id, "owner")
-        owner = conn.execute("SELECT owner_user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
-        members = conn.execute(
+        conn.execute("BEGIN")
+        owner_id = project_owner(conn, project_id)
+        rows = conn.execute(
             "SELECT user_id, permission FROM project_members WHERE project_id = ? ORDER BY user_id", (project_id,)
         ).fetchall()
-    return [{"user_id": owner["owner_user_id"], "permission": "owner"}, *map(row_to_dict, members)]
+    members = [{"user_id": owner_id, "permission": "owner"}, *map(row_to_dict, rows)]
+    current = identity.actor.get()
+    directory_available = True
+    for member in members:
+        uid = member["user_id"]
+        profile = current.profile if current and current.user_id == uid else None
+        if profile is None and directory_available:
+            try:
+                profile = identity.app_user_profile(uid)
+            except HTTPException:
+                directory_available = False
+        member["profile"] = profile
+    return members
+
+
+@app.post("/api/projects/{project_id}/members/lookup")
+def api_lookup_member(project_id: str, payload: UserLookup):
+    with db() as conn:
+        owner_id = project_owner(conn, project_id)
+    match = identity.find_app_user(payload.username)
+    if not match or match[0] == owner_id:
+        return None
+    uid, profile = match
+    return {"user_id": uid, "profile": profile}
+
+
+def set_project_members(project_id: str, users: list[MemberTarget], default_permission: str | None = None) -> list[str]:
+    targets: dict[str, tuple[str, str | None]] = {}
+    for user in users:
+        member_id = identity.user_id(user.user_id)
+        if member_id in targets:
+            raise HTTPException(400, "批量设置中包含重复用户")
+        permission = user.permission if user.permission is not None else default_permission
+        if permission not in {"read", "write"}:
+            raise HTTPException(400, "Permission must be read or write")
+        targets[member_id] = (permission, user.username)
+    if any(username is not None for _, username in targets.values()):
+        with db() as conn:
+            project_owner(conn, project_id)
+        for member_id, (_, username) in targets.items():
+            if username is not None:
+                identity.require_app_user(member_id, username)
+    current = identity.actor.get()
+    require_existing = current is not None and not current.legacy
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if project_owner(conn, project_id) in targets:
+            raise HTTPException(400, "Owner permission cannot be changed")
+        for member_id, (permission, username) in targets.items():
+            if username is None and require_existing:
+                changed = conn.execute(
+                    "UPDATE project_members SET permission = ? WHERE project_id = ? AND user_id = ?",
+                    (permission, project_id, member_id),
+                )
+                if not changed.rowcount:
+                    raise HTTPException(400, "请按完整用户名查找并选择用户")
+            else:
+                conn.execute(
+                    """INSERT INTO project_members(project_id, user_id, permission) VALUES (?, ?, ?)
+                       ON CONFLICT(project_id, user_id) DO UPDATE SET permission = excluded.permission""",
+                    (project_id, member_id, permission),
+                )
+    return list(targets)
+
+
+@app.put("/api/projects/{project_id}/members")
+def api_set_members(project_id: str, payload: MembersUpdate):
+    updated = set_project_members(project_id, payload.users, payload.permission)
+    return {"updated": len(updated)}
 
 
 @app.put("/api/projects/{project_id}/members/{member_id}")
 def api_set_member(project_id: str, member_id: str, payload: MemberUpdate):
-    member_id = identity.user_id(member_id)
-    if payload.permission not in {"read", "write"}:
-        raise HTTPException(400, "Permission must be read or write")
-    with db() as conn:
-        identity.require(conn, project_id, "owner")
-        owner = conn.execute("SELECT owner_user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if member_id == owner["owner_user_id"]:
-            raise HTTPException(400, "Owner permission cannot be changed")
-        conn.execute(
-            """INSERT INTO project_members(project_id, user_id, permission) VALUES (?, ?, ?)
-               ON CONFLICT(project_id, user_id) DO UPDATE SET permission = excluded.permission""",
-            (project_id, member_id, payload.permission),
-        )
-    return {"user_id": member_id, "permission": payload.permission}
+    target = MemberTarget(user_id=member_id, username=payload.username, permission=payload.permission)
+    updated = set_project_members(project_id, [target])
+    return {"user_id": updated[0], "permission": payload.permission}
 
 
 @app.delete("/api/projects/{project_id}/members/{member_id}")
 def api_remove_member(project_id: str, member_id: str):
     member_id = identity.user_id(member_id)
     with db() as conn:
-        identity.require(conn, project_id, "owner")
-        owner = conn.execute("SELECT owner_user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if member_id == owner["owner_user_id"]:
+        conn.execute("BEGIN IMMEDIATE")
+        if member_id == project_owner(conn, project_id):
             raise HTTPException(400, "Owner permission cannot be removed")
         conn.execute("DELETE FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, member_id))
+    return {"ok": True}
+
+
+@app.put("/api/projects/{project_id}/owner")
+def api_transfer_project(project_id: str, payload: OwnerUpdate):
+    new_owner = identity.user_id(payload.user_id)
+    with db() as conn:
+        project_owner(conn, project_id)
+    identity.require_app_user(new_owner, payload.username)
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        old_owner = project_owner(conn, project_id)
+        if new_owner == old_owner:
+            raise HTTPException(400, "该用户已是项目拥有者")
+        conn.execute("UPDATE projects SET owner_user_id = ? WHERE id = ?", (new_owner, project_id))
+        conn.execute("DELETE FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, new_owner))
+        if old_owner != identity.LEGACY_OWNER:
+            conn.execute(
+                """INSERT INTO project_members(project_id, user_id, permission) VALUES (?, ?, 'write')
+                   ON CONFLICT(project_id, user_id) DO UPDATE SET permission = excluded.permission""",
+                (project_id, old_owner),
+            )
     return {"ok": True}
 
 
 @app.get("/api/auth/me")
 def api_me():
     current = identity.actor.get()
-    return {"user_id": current.user_id}
+    return {"user_id": current.user_id, "profile": current.profile}
 
 
 @app.put("/api/projects/{project_id}/pages/order")

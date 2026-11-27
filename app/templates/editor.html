@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/page-actions.css?v=20260903-page-copy-v3" />
   <link rel="stylesheet" href="/static/media-pages.css?v=20260906-video-pages" />
   <link rel="stylesheet" href="/static/overlay-interactions.css?v=20260907-overlay-z-order" />
-  {% if project.permission == "owner" %}<link rel="stylesheet" href="/static/project-members.css" />{% endif %}
+  {% if project.permission == "owner" %}<link rel="stylesheet" href="/static/project-members.css?v=20261127-member-roles" />{% endif %}
 </head>
 <body class="editor-body">
   <div id="app" data-project-id="{{ project.id }}" class="editor-shell">
@@ -126,10 +126,6 @@
     </form>
   </dialog>
 
-  <dialog id="confirmDialog" class="dialog compact-dialog">
-    <form method="dialog"><h2>确认删除</h2><p id="confirmText"></p><div class="dialog-actions"><button type="button" id="confirmCancel" class="ghost-btn">取消</button><button type="button" id="confirmOk" class="danger-btn">删除</button></div></form>
-  </dialog>
-
   <dialog id="renameDialog" class="dialog compact-dialog">
     <form method="dialog" id="renameForm">
       <h2 id="renameTitle">重命名</h2>
@@ -144,24 +140,60 @@
 
   <script src="/static/frame-fit.js?v=20260827-media-overlay"></script>
   <script src="/static/page-list.js?v=20260831-page-management"></script>
-  <script src="/static/editor.js?v=20261127-project-permissions"></script>
+  <script src="/static/dialogs.js?v=20261127-shared-dialogs"></script>
+  <script src="/static/editor.js?v=20261127-shared-dialogs"></script>
   <script src="/static/overlay-z-order.js?v=20260907-overlay-z-order"></script>
   <script src="/static/page-actions.js?v=20260906-styled-dialogs"></script>
   <script src="/static/editor-media.js?v=20260906-styled-dialogs"></script>
   <script src="/static/html-interaction-layer.js?v=20260906-overlay-interactions-v2"></script>
   {% if project.permission == "owner" %}
-  <dialog id="projectMembersDialog" class="dialog">
-    <form id="projectMembersForm">
-      <h2>项目权限管理</h2>
-      <p>输入 Pero 用户 ID（UUID），分配阅读或编辑权限。</p>
-      <div id="projectMembersList" class="project-member-list" aria-live="polite"></div>
-      <label>用户 ID<input id="memberUserId" required placeholder="Pero 用户 UUID" /></label>
-      <label>权限<select id="memberPermission"><option value="read">只读</option><option value="write">读写</option></select></label>
-      <p id="projectMembersError" role="status"></p>
-      <div class="dialog-actions"><button class="ghost-btn" id="closeMembersBtn" type="button">关闭</button><button class="primary-btn" type="submit">保存权限</button></div>
+  {% macro user_picker(id, label) %}
+  <div class="project-user-picker">
+    <form>
+      <label for="{{ id }}">{{ label }}</label>
+      <div class="member-search-row">
+        <input id="{{ id }}" type="text" required maxlength="64" placeholder="输入完整用户名" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button class="ghost-btn" type="submit" aria-controls="{{ id }}Options" aria-expanded="false">查找</button>
+      </div>
     </form>
+    <div id="{{ id }}Options" class="member-options" hidden></div>
+  </div>
+  {% endmacro %}
+  <dialog id="projectMembersDialog" class="dialog project-members-dialog" aria-labelledby="projectMembersTitle">
+    <div class="project-members-content">
+      <header class="project-members-header">
+        <h2 id="projectMembersTitle">项目权限管理</h2>
+        <button class="ghost-btn" id="closeMembersBtn" type="button">关闭</button>
+      </header>
+      <ul id="projectMembersList" class="project-member-list" aria-label="项目成员"></ul>
+      <h3 class="members-section-title">批量设置成员权限</h3>
+      {{ user_picker('memberUsername', '用户') }}
+      <div id="selectedMembers" class="member-selection" hidden>
+        <p id="selectedMembersCount" aria-live="polite"></p>
+        <ul aria-label="已选用户"></ul>
+      </div>
+      <p id="projectMembersStatus" class="project-members-status" role="status"></p>
+      <div class="dialog-actions">
+        <button class="primary-btn" id="saveMembersBtn" type="button" disabled>保存成员权限</button>
+      </div>
+    </div>
   </dialog>
-  <script src="/static/project-members.js"></script>
+  <dialog id="projectOwnerDialog" class="dialog project-members-dialog project-owner-dialog" aria-labelledby="projectOwnerTitle">
+    <div class="project-members-content">
+      <header class="project-members-header">
+        <h2 id="projectOwnerTitle">转移项目拥有权</h2>
+        <button class="ghost-btn" id="closeOwnerBtn" type="button">返回</button>
+      </header>
+      <p class="owner-transfer-note">项目只能有一位拥有者。转移后，原拥有者保留读写权限。</p>
+      {{ user_picker('ownerUsername', '新拥有者') }}
+      <div id="selectedOwner" class="member-selection" hidden></div>
+      <p id="projectOwnerStatus" class="project-members-status" role="status"></p>
+      <div class="dialog-actions">
+        <button class="danger-btn" id="transferProjectBtn" type="button" disabled>转移拥有权</button>
+      </div>
+    </div>
+  </dialog>
+  <script src="/static/project-members.js?v=20261127-member-roles"></script>
   {% endif %}
 </body>
 </html>

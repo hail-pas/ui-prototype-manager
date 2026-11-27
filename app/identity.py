@@ -20,14 +20,40 @@ from fastapi.responses import RedirectResponse
 
 PERO_COOKIE = "uipm_pero"
 FLOW_COOKIE = "uipm_oauth_flow"
+SIGNED_OUT_COOKIE = "uipm_signed_out"
 LEGACY_OWNER = "__legacy__"
 ROLES = {"read": 1, "write": 2, "owner": 3}
+
+
+@dataclass(frozen=True)
+class Profile:
+    username: str
+    nickname: str = ""
+    avatar_url: str = ""
+
+    @classmethod
+    def from_claims(cls, claims: dict) -> Profile | None:
+        username = claims.get("preferred_username")
+        if not isinstance(username, str) or not username:
+            return None
+        nickname = claims.get("name")
+        picture = claims.get("picture")
+        avatar_url = ""
+        if isinstance(picture, str):
+            try:
+                url = urlsplit(picture)
+                if url.scheme in {"https", "http"} and url.hostname and not (url.username or url.password):
+                    avatar_url = picture
+            except ValueError:
+                pass
+        return cls(username, nickname if isinstance(nickname, str) else "", avatar_url)
 
 
 @dataclass(frozen=True)
 class Actor:
     user_id: str
     legacy: bool = False
+    profile: Profile | None = None
 
 
 actor: ContextVar[Actor | None] = ContextVar("actor", default=None)
@@ -75,7 +101,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def post(endpoint: str, data: dict) -> dict:
+def post(endpoint: str, data: dict, *, allow_missing: bool = False) -> dict:
     request = Request(
         setting("ISSUER").rstrip("/") + endpoint,
         data=urlencode({**data, "client_id": setting("CLIENT_ID"), "client_secret": setting("CLIENT_SECRET")}).encode(),
@@ -88,6 +114,8 @@ def post(endpoint: str, data: dict) -> dict:
             raise ValueError("Invalid response")
         return result
     except HTTPError as exc:
+        if allow_missing and exc.code == 404:
+            return {}
         if endpoint.endswith("/token") and exc.code in (400, 401):
             raise HTTPException(401, "Pero login failed") from None
         raise HTTPException(503, "Pero authentication unavailable") from None
@@ -106,9 +134,55 @@ def verify(token: str) -> Actor | None:
             or not isinstance(result.get("exp"), (int, float)) or result["exp"] <= time.time()):
         return None
     try:
-        return Actor(user_id(result.get("sub")))
+        return Actor(user_id(result.get("sub")), profile=Profile.from_claims(result))
     except HTTPException:
         return None
+
+
+def directory_account(data: dict) -> dict:
+    if configured() and all(setting(name) for name in ("CLIENT_ID", "CLIENT_SECRET")):
+        try:
+            return post("/api/accounts/sync", data, allow_missing=True)
+        except HTTPException:
+            pass
+    raise HTTPException(503, "Pero 用户查询暂不可用，请检查账户同步配置")
+
+
+def account_profile(account: object) -> Profile | None:
+    if not isinstance(account, dict) or account.get("active") is not True:
+        return None
+    claims = account.get("profile")
+    return Profile.from_claims(claims) if isinstance(claims, dict) else None
+
+
+def app_user_profile(uid: str) -> Profile | None:
+    if uid == LEGACY_OWNER:
+        return None
+    account = directory_account({"sub": uid})
+    return account_profile(account) if account.get("sub") == uid else None
+
+
+def exact_username(value: str) -> str:
+    value = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", value):
+        raise HTTPException(400, "请输入完整的 Pero 用户名")
+    return value.lower()
+
+
+def find_app_user(username: str) -> tuple[str, Profile] | None:
+    target = exact_username(username)
+    account = directory_account({"username": target})
+    profile = account_profile(account)
+    if profile and profile.username.lower() == target:
+        return user_id(account.get("sub")), profile
+    return None
+
+
+def require_app_user(uid: str, username: str) -> None:
+    target = exact_username(username)
+    profile = app_user_profile(uid)
+    if not profile or profile.username.lower() != target:
+        raise HTTPException(400, "该用户当前无法加入项目，请重新查找")
 
 
 def cookie_secure() -> bool:
@@ -127,13 +201,20 @@ def login(request: WebRequest):
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     next_url = safe_next(request.query_params.get("next", "/"))
-    response = RedirectResponse(setting("ISSUER").rstrip("/") + "/oauth2/authorize?" + urlencode({
+    signed_out = request.cookies.get(SIGNED_OUT_COOKIE)
+    params = {
         "client_id": setting("CLIENT_ID"), "redirect_uri": setting("REDIRECT_URI"),
-        "response_type": "code", "scope": "openid", "state": state,
+        "response_type": "code", "scope": "openid profile", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256",
-    }), status_code=303)
+    }
+    flow = [state, verifier, next_url]
+    if signed_out:
+        params["prompt"] = "login"
+        flow.append(signed_out)
+    response = RedirectResponse(setting("ISSUER").rstrip("/") + "/oauth2/authorize?" + urlencode(params),
+                                status_code=303)
     # Each authorization attempt retains its own return path, even across tabs.
-    response.set_cookie(f"{FLOW_COOKIE}_{state}", json.dumps([state, verifier, next_url]), max_age=600,
+    response.set_cookie(f"{FLOW_COOKIE}_{state}", json.dumps(flow), max_age=600,
                         httponly=True, secure=cookie_secure(), samesite="lax", path="/auth/callback")
     return response
 
@@ -145,9 +226,10 @@ def callback(request: WebRequest):
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", requested_state):
         raise HTTPException(400, "Invalid or expired login request")
     cookie_name = f"{FLOW_COOKIE}_{requested_state}"
+    signed_out = request.cookies.get(SIGNED_OUT_COOKIE)
     try:
-        state, verifier, next_url = json.loads(request.cookies.get(cookie_name, ""))
-        if not secrets.compare_digest(state, requested_state):
+        state, verifier, next_url, *logout_marker = json.loads(request.cookies.get(cookie_name, ""))
+        if not secrets.compare_digest(state, requested_state) or logout_marker != ([signed_out] if signed_out else []):
             raise ValueError()
         code = request.query_params["code"]
     except (ValueError, KeyError, TypeError):
@@ -167,6 +249,8 @@ def callback(request: WebRequest):
                         secure=cookie_secure(), samesite="lax", path="/")
     response.delete_cookie(cookie_name, path="/auth/callback")
     response.delete_cookie("uipm_token", path="/")
+    if signed_out:
+        response.delete_cookie(SIGNED_OUT_COOKIE, path="/", httponly=True, secure=cookie_secure())
     return response
 
 
@@ -200,7 +284,7 @@ def require(conn, project_id: str, permission: str | None = None) -> str:
     if actual is None:
         raise HTTPException(404, "Project not found")
     if ROLES[actual] < ROLES[minimum]:
-        raise HTTPException(403, "Insufficient project permission")
+        raise HTTPException(403, "你没有权限执行此项目操作")
     return actual
 
 

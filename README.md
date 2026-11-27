@@ -83,7 +83,7 @@ http://localhost:8080
 
 ## 2. Pero 登录及项目权限
 
-在 Pero 创建 confidential OAuth 客户端，启用 authorization_code、openid，登记实际回调 URI。应用选择 personal（个人）访问模式，不需要在 UIPM 中存储或处理租户 ID。配置：
+在 Pero 创建 confidential OAuth 客户端，启用 `authorization_code` 和 `openid profile`，登记实际回调 URI。应用选择 personal（个人）访问模式，不需要在 UIPM 中存储或处理租户 ID。配置：
 
 ```dotenv
 UIPM_PERO_ISSUER=https://accounts.example.com
@@ -98,9 +98,13 @@ UIPM_ACCESS_KEY=原有密钥
 - 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。有效旧 Token 保留原来的全局访问权限，不受项目 owner / write / read 限制，可读写、删除所有项目及管理成员；不提供浏览器密钥登录入口。仅 Pero 用户受项目权限限制。请将 UIPM_ACCESS_KEY 和旧 Token 作为全局管理员凭据保管，不分发给普通用户。
 - 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份，后续首次配置自动补齐）。已经归属真实用户的项目不会因重启或更改此配置而被重新分配，因此首次升级前请确认 UUID。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
 - owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
-- 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
+- 首页显示当前 Pero 账号的头像、昵称和用户名。此前仅授权 `openid` 的会话需退出后通过 Pero 重新登录，以取得 `profile` 声明。
+- 项目权限管理支持选中多位用户，为每人分别选择只读或读写，再一次保存。现有成员可从项目列表选入，新成员需输入完整的 Pero 用户名查找并从下拉结果中选中。
+- 在拥有者一行点击「转移拥有权」，在独立弹窗中选择一位新拥有者并确认。转移后原拥有者保留读写权限，新拥有者可以管理成员和删除项目。
+- 跨用户资料、添加成员和转移拥有权依赖 Pero 的账户同步能力。该 confidential 客户端须由 Pero 超级管理员启用账户生命周期同步并配置有效接收地址，且允许 `profile` scope。UIPM 使用新版 `/api/accounts/sync` 的 `username` 参数按完整用户名查询本应用下的有效账号，忽略大小写。`sub` 参数用于读取已知成员资料和写入前复核目标资格。目录不可用时仍可修改或移除已知项目成员。
 - 原有预览深链接 `/project/{project_id}/play?page={page_id}` 保持不变；未登录时经 Pero 登录后回到原链接（包括 page 参数），已有有效旧 Cookie 时无需 Pero。外部网页回到当前预览的 Bridge URL（`/api/pages/{page_id}/bridge-url` 返回的稳定签名链接）保持原有格式、204 响应及短期导航 Cookie，不是登录凭据，不授予项目或资源访问权限。Pero 用户生成 Bridge URL 时仍需具有目标项目的读取权限。
-- Pero 用户新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。旧 Token 签发的资源 URL 保持原格式和访问语义；升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。退出仅清理本应用 Cookie，不退出其他 Pero 应用的 SSO。
+- Pero 用户新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。旧 Token 签发的资源 URL 保持原格式和访问语义；升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。
+- 退出登录后，当前浏览器访问受保护页面会先看到「已退出」页。点击「重新登录」后，Pero 会要求重新认证，成功后返回原页面。退出的作用范围为当前应用的浏览器会话。
 
 ## 3. Docker 部署
 
