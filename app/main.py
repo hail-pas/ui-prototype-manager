@@ -145,7 +145,10 @@ async def auth_middleware(request: Request, call_next):
         or path.startswith(("/static/", "/content/", "/overlay-content/"))
     )
     if public:
-        return await call_next(request)
+        response = await call_next(request)
+        if path in {"/login", "/auth/callback", "/api/auth/login", "/logout", "/signed-out"}:
+            response.headers["Cache-Control"] = "no-store"
+        return response
     current = None
     header = request.headers.get("authorization")
     pero_token = request.cookies.get(identity.PERO_COOKIE)
@@ -183,8 +186,12 @@ async def auth_middleware(request: Request, call_next):
         target = request.url.path
         if request.url.query:
             target += "?" + request.url.query
-        return RedirectResponse(url=f"/login?next={quote(target, safe='')}", status_code=303)
-    return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        return RedirectResponse(
+            url=f"/login?next={quote(target, safe='')}", status_code=303,
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse({"detail": "Authentication required"}, status_code=401,
+                        headers={"Cache-Control": "no-store"})
 
 
 def db() -> sqlite3.Connection:
@@ -341,7 +348,8 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                owner_user_id TEXT NOT NULL DEFAULT '__legacy__'
             );
 
             CREATE TABLE IF NOT EXISTS pages (
@@ -432,6 +440,9 @@ def init_db() -> None:
                 ON overlays(page_id, z_index, created_at);
             """
         )
+        # Serialize the schema check/ALTER with other startup processes.
+        # The existing database and its project IDs remain in place.
+        conn.execute("BEGIN IMMEDIATE")
         identity.migrate(conn)
         ensure_overlay_url_schema(conn)
         ensure_interaction_external_schema(conn)
@@ -447,7 +458,7 @@ def init_db() -> None:
         }
         if not required_columns.issubset(page_columns):
             raise RuntimeError(
-                f"Database schema is incompatible; remove {DB_PATH} and restart"
+                f"Database schema is incompatible: {DB_PATH}. Keep a backup and upgrade from a supported schema."
             )
 
 
@@ -1547,7 +1558,7 @@ def pero_callback(request: Request):
 
 @app.post("/api/auth/login")
 def api_login(payload: LoginRequest):
-    if not hmac.compare_digest(payload.key, access_key()):
+    if not hmac.compare_digest(payload.key.encode("utf-8"), access_key().encode("utf-8")):
         raise HTTPException(401, "密钥错误")
     response = JSONResponse({"ok": True, "expires_in": TOKEN_TTL_SECONDS})
     response.set_cookie(

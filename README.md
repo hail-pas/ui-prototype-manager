@@ -26,11 +26,13 @@
 - **Pero 登录**：OIDC 授权码 + PKCE，服务端在线校验访问 Token；按项目分配 owner / write / read 权限
 - SQLite 元数据 + 本地持久化目录
 
-> 升级时保留现有 data/；首次启用 Pero 前备份 SQLite，并配置历史项目拥有者 UUID。启动时自动补充项目权限字段与成员表，不删除项目或资源。
+> **从旧版本升级：** 保留现有 data/、对象存储配置和原 UIPM_ACCESS_KEY，不删除数据库或重新上传资源。升级前备份 SQLite 数据库，配置 Pero 客户端及历史项目拥有者 UUID（见第 2 节）。原密钥不可随意更换，否则旧登录 Token、资源 URL 和稳定的 Preview Bridge URL 将失效。
+>
+> 新版本启动时自动补充项目权限字段与成员表，现有项目 ID、页面 ID、交互和资源保持不变。未配置 Pero 时，旧 Token 接口和已有有效 Cookie 仍能使用，但没有新浏览器登录入口；因此面向浏览器的部署应在升级前准备好 Pero 配置。
 
 ## 1. 本地启动
 
-要求：Python 3.11+、uv。
+要求：Python 3.11+、uv。需要通过浏览器使用时，先设置第 2 节的 Pero 环境变量；以下仅展示原有启动命令。
 
 ### 方式 A：在项目目录直接运行
 
@@ -94,7 +96,7 @@ UIPM_ACCESS_KEY=原有密钥
 
 - 浏览器访问 /login 自动跳转 Pero；回调交换访问 Token，服务端通过 /api/oauth2/introspect 检查 active、client_id、aud、iss、exp、token_type 和 sub。Token 过期后重新登录。
 - 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。有效旧 Token 保留原来的全局访问权限，不受项目 owner / write / read 限制，可读写、删除所有项目及管理成员；不提供浏览器密钥登录入口。仅 Pero 用户受项目权限限制。请将 UIPM_ACCESS_KEY 和旧 Token 作为全局管理员凭据保管，不分发给普通用户。
-- 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份）。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
+- 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份，后续首次配置自动补齐）。已经归属真实用户的项目不会因重启或更改此配置而被重新分配，因此首次升级前请确认 UUID。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
 - owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
 - 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
 - 原有预览深链接 `/project/{project_id}/play?page={page_id}` 保持不变；未登录时经 Pero 登录后回到原链接（包括 page 参数），已有有效旧 Cookie 时无需 Pero。外部网页回到当前预览的 Bridge URL（`/api/pages/{page_id}/bridge-url` 返回的稳定签名链接）保持原有格式、204 响应及短期导航 Cookie，不是登录凭据，不授予项目或资源访问权限。Pero 用户生成 Bridge URL 时仍需具有目标项目的读取权限。
@@ -106,11 +108,7 @@ UIPM_ACCESS_KEY=原有密钥
 cp .env.example .env
 ```
 
-至少修改：
-
-```dotenv
-UIPM_ACCESS_KEY=your-secret-key
-```
+新部署设置 UIPM_ACCESS_KEY，升级保留原值；浏览器登录需同时配置第 2 节的 Pero 参数和拥有者 UUID。原有数据目录及 S3/OSS 设置保持不变。
 
 然后：
 
@@ -307,6 +305,6 @@ Project
 
 ## 9. 当前边界
 
-ZIP 页面包必须在根目录或唯一的单层包装目录中包含 `index.html`，且一个 ZIP 只包含一个 HTML 文件；包内相对 CSS/JS/图片/字体/音视频资源会保留目录结构。暂不支持以 `/` 开头的站点根路径、多 HTML 文档页面包、HTML/CSS/JS 编辑、组件拖拽、页面排序、多人账号、复杂权限、版本控制、条件跳转、动画转场、跨项目跳转、S3 Bucket 自动创建。
+ZIP 页面包必须在根目录或唯一的单层包装目录中包含 `index.html`，且一个 ZIP 只包含一个 HTML 文件；包内相对 CSS/JS/图片/字体/音视频资源会保留目录结构。暂不支持以 `/` 开头的站点根路径、多 HTML 文档页面包、HTML/CSS/JS 编辑、组件拖拽、页面排序、用户目录同步、复杂角色权限、版本控制、条件跳转、动画转场、跨项目跳转、S3 Bucket 自动创建。
 
 上传 HTML 使用 `sandbox="allow-scripts"` iframe。如果未来允许不可信外部用户上传 HTML，建议增加独立资源域、HTML 清洗和更严格 CSP。外部网页是否能在 Preview 中显示由目标站点的 `X-Frame-Options`、CSP `frame-ancestors` 等安全策略决定；被阻止时应用不会绕过目标站点限制。

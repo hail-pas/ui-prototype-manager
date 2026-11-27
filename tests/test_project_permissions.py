@@ -114,20 +114,47 @@ class ProjectPermissionsTests(unittest.TestCase):
         self.assertFalse(main.valid_content_token("page-a", token))
 
     def test_migration_preserves_existing_projects(self):
+        # Exercise ALTER TABLE on a real pre-permissions projects schema, not
+        # just rows inserted into the already-upgraded table.
         with main.db() as conn:
+            conn.execute("DROP TABLE project_members")
+            conn.execute("DROP INDEX idx_projects_owner")
+            conn.execute("ALTER TABLE projects DROP COLUMN owner_user_id")
             conn.execute("INSERT INTO projects(id, name, created_at) VALUES ('old', 'Old', ?)", (main.now_iso(),))
+            conn.execute(
+                """INSERT INTO pages(id, project_id, name, type, storage_backend,
+                   storage_prefix, entry_path, created_at)
+                   VALUES ('old-page', 'old', 'Page', 'image', 'local', 'assets/old', 'old.png', ?)""",
+                (main.now_iso(),),
+            )
+        old_bridge = preview_bridge.create_bridge_token("old", "old-page")
+        old_token = main.create_token()
+        # An API-only deployment can upgrade first and enable Pero later.
+        with patch.dict(os.environ, {"UIPM_LEGACY_OWNER_ID": "", "UIPM_PERO_ISSUER": ""}):
+            main.init_db()
+            with main.db() as conn:
+                self.assertEqual(conn.execute("SELECT owner_user_id FROM projects WHERE id = 'old'").fetchone()[0], identity.LEGACY_OWNER)
+        main.init_db()
         main.init_db()
         with main.db() as conn:
             self.assertEqual(conn.execute("SELECT owner_user_id FROM projects WHERE id = 'old'").fetchone()[0], OWNER)
+            self.assertEqual(conn.execute("SELECT project_id FROM pages WHERE id = 'old-page'").fetchone()[0], "old")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with patch.dict(os.environ, {"UIPM_LEGACY_OWNER_ID": OTHER}):
+            main.init_db()
+            with main.db() as conn:
+                self.assertEqual(conn.execute("SELECT owner_user_id FROM projects WHERE id = 'old'").fetchone()[0], OWNER)
+        self.assertTrue(main.valid_token(old_token))
+        self.assertEqual(preview_bridge.create_bridge_token("old", "old-page"), old_bridge)
 
-    def http(self, path, *, cookies=None):
+    def http(self, path, *, cookies=None, method="GET", extra_headers=()):
         # Exercise actual ASGI routing/middleware without another dependency.
         async def run():
             url = urlsplit(path)
             sent = []
             first = True
             wait = asyncio.Event()
-            headers = [(b"host", b"uipm.example")]
+            headers = [(b"host", b"uipm.example"), *extra_headers]
             if cookies:
                 headers.append((b"cookie", cookies.encode("ascii")))
 
@@ -146,7 +173,7 @@ class ProjectPermissionsTests(unittest.TestCase):
             try:
                 await main.app({
                     "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-                    "http_version": "1.1", "method": "GET", "scheme": "https",
+                    "http_version": "1.1", "method": method, "scheme": "https",
                     "server": ("uipm.example", 443), "client": ("127.0.0.1", 12345),
                     "root_path": "", "path": url.path, "raw_path": url.path.encode(),
                     "query_string": url.query.encode(), "headers": headers,
@@ -162,6 +189,19 @@ class ProjectPermissionsTests(unittest.TestCase):
             return start["status"], result_headers, body
 
         return asyncio.run(run())
+
+    def test_legacy_http_access_does_not_depend_on_pero(self):
+        self.set_actor(OTHER, "POST")
+        other_project = main.api_create_project(main.ProjectCreate(name="Other"))["id"]
+        token = main.create_token()
+        cookie = f"{main.TOKEN_COOKIE}={token}"
+        with patch.object(identity, "verify", side_effect=HTTPException(503, "Pero unavailable")) as verify:
+            self.assertEqual(self.http(f"/api/projects/{other_project}", cookies=cookie)[0], 200)
+            self.assertEqual(self.http(f"/api/projects/{other_project}", extra_headers=[(b"authorization", f"Bearer {token}".encode())])[0], 200)
+            # Legacy requests did not enforce Origin; this is intentionally preserved.
+            self.assertEqual(self.http(f"/api/projects/{other_project}", cookies=cookie, method="DELETE",
+                                       extra_headers=[(b"origin", b"https://external.example")])[0], 200)
+            verify.assert_not_called()
 
     def test_external_preview_and_bridge_compatibility(self):
         with main.db() as conn:

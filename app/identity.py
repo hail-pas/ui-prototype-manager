@@ -180,6 +180,10 @@ def role(conn, project_id: str, current: Actor | None = None) -> str | None:
     if current is None:
         # Internal calls and existing direct unit tests are not HTTP entry points.
         return "owner"
+    # The old global credential does not need a project membership join.
+    if current.legacy:
+        exists = conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return "owner" if exists else None
     row = conn.execute(
         """SELECT p.owner_user_id, m.permission FROM projects p
            LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
@@ -187,8 +191,7 @@ def role(conn, project_id: str, current: Actor | None = None) -> str | None:
     ).fetchone()
     if row is None:
         return None
-    # The pre-Pero shared access key remains a privileged integration credential.
-    return "owner" if current.legacy or row["owner_user_id"] == current.user_id else row["permission"]
+    return "owner" if row["owner_user_id"] == current.user_id else row["permission"]
 
 
 def require(conn, project_id: str, permission: str | None = None) -> str:
@@ -204,7 +207,9 @@ def require(conn, project_id: str, permission: str | None = None) -> str:
 def migrate(conn) -> None:
     if "owner_user_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}:
         conn.execute("ALTER TABLE projects ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '__legacy__'")
-    conn.execute("UPDATE projects SET owner_user_id = ? WHERE owner_user_id = ?", (legacy_owner(), LEGACY_OWNER))
+    owner = legacy_owner()
+    if owner != LEGACY_OWNER:
+        conn.execute("UPDATE projects SET owner_user_id = ? WHERE owner_user_id = ?", (owner, LEGACY_OWNER))
     conn.execute("""CREATE TABLE IF NOT EXISTS project_members (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         user_id TEXT NOT NULL,

@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/page-actions.css?v=20260903-page-copy-v3" />
   <link rel="stylesheet" href="/static/media-pages.css?v=20260906-video-pages" />
   <link rel="stylesheet" href="/static/overlay-interactions.css?v=20260907-overlay-z-order" />
+  {% if project.permission == "owner" %}<link rel="stylesheet" href="/static/project-members.css" />{% endif %}
 </head>
 <body class="editor-body">
   <div id="app" data-project-id="{{ project.id }}" class="editor-shell">
@@ -143,7 +144,7 @@
 
   <script src="/static/frame-fit.js?v=20260827-media-overlay"></script>
   <script src="/static/page-list.js?v=20260831-page-management"></script>
-  <script src="/static/editor.js?v=20260906-styled-dialogs"></script>
+  <script src="/static/editor.js?v=20261127-project-permissions"></script>
   <script src="/static/overlay-z-order.js?v=20260907-overlay-z-order"></script>
   <script src="/static/page-actions.js?v=20260906-styled-dialogs"></script>
   <script src="/static/editor-media.js?v=20260906-styled-dialogs"></script>
@@ -160,7 +161,6 @@
       <div class="dialog-actions"><button class="ghost-btn" id="closeMembersBtn" type="button">关闭</button><button class="primary-btn" type="submit">保存权限</button></div>
     </form>
   </dialog>
-  <link rel="stylesheet" href="/static/project-members.css" />
   <script src="/static/project-members.js"></script>
   {% endif %}
 </body>
