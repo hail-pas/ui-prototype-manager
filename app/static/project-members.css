@@ -1,0 +1,5 @@
+.project-member-list { display: grid; gap: 8px; max-height: 240px; overflow: auto; margin: 12px 0; }
+.project-member-list > div { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 0; border-bottom: 1px solid currentColor; }
+.project-member-list > div > span { flex: 1 1 200px; font-size: 12px; overflow-wrap: anywhere; }
+#projectMembersError { color: #d44; overflow-wrap: anywhere; }
+#currentUser { font-size: 12px; overflow-wrap: anywhere; }

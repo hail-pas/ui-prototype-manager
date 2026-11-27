@@ -101,7 +101,7 @@ def verify(token: str) -> Actor | None:
     if (result.get("active") is not True or result.get("token_type") != "Bearer"
             or result.get("client_id") != setting("CLIENT_ID")
             or result.get("aud") != setting("CLIENT_ID")
-            or result.get("iss") != setting("ISSUER").rstrip("/")
+            or result.get("iss") != setting("ISSUER")
             or not isinstance(result.get("exp"), (int, float)) or result["exp"] <= time.time()):
         return None
     try:
@@ -138,6 +138,8 @@ def login(request: WebRequest):
 
 
 def callback(request: WebRequest):
+    if not configured():
+        raise HTTPException(503, "Pero login is not configured")
     try:
         state, verifier, next_url = json.loads(request.cookies.get(FLOW_COOKIE, ""))
         if not secrets.compare_digest(state, request.query_params.get("state", "")):
@@ -180,8 +182,6 @@ def role(conn, project_id: str, current: Actor | None = None) -> str | None:
     ).fetchone()
     if row is None:
         return None
-    if current.legacy and not configured():
-        return "owner"
     return "owner" if row["owner_user_id"] == current.user_id else row["permission"]
 
 

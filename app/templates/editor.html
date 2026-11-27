@@ -153,13 +153,14 @@
     <form id="projectMembersForm">
       <h2>项目权限管理</h2>
       <p>输入 Pero 用户 ID（UUID），分配阅读或编辑权限。</p>
-      <div id="projectMembersList"></div>
+      <div id="projectMembersList" class="project-member-list" aria-live="polite"></div>
       <label>用户 ID<input id="memberUserId" required placeholder="Pero 用户 UUID" /></label>
       <label>权限<select id="memberPermission"><option value="read">只读</option><option value="write">读写</option></select></label>
       <p id="projectMembersError" role="status"></p>
       <div class="dialog-actions"><button class="ghost-btn" id="closeMembersBtn" type="button">关闭</button><button class="primary-btn" type="submit">保存权限</button></div>
     </form>
   </dialog>
+  <link rel="stylesheet" href="/static/project-members.css" />
   <script src="/static/project-members.js"></script>
   {% endif %}
 </body>

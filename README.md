@@ -81,7 +81,7 @@ http://localhost:8080
 
 ## 2. Pero 登录及项目权限
 
-在 Pero 创建 confidential OAuth 客户端，启用 authorization_code、openid，登记实际回调 URI。按 Pero 应用规则启用个人用户访问。配置：
+在 Pero 创建 confidential OAuth 客户端，启用 authorization_code、openid，登记实际回调 URI。应用选择 personal（个人）访问模式，不需要在 UIPM 中存储或处理租户 ID。配置：
 
 ```dotenv
 UIPM_PERO_ISSUER=https://accounts.example.com
@@ -93,11 +93,11 @@ UIPM_ACCESS_KEY=原有密钥
 ```
 
 - 浏览器访问 /login 自动跳转 Pero；回调交换访问 Token，服务端通过 /api/oauth2/introspect 检查 active、client_id、aud、iss、exp、token_type 和 sub。Token 过期后重新登录。
-- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。启用 Pero 后，旧 Token 仅代表 UIPM_LEGACY_OWNER_ID，而非全局管理员。未配置 Pero 时保留原 API 全局访问行为，但不提供浏览器密钥登录。
+- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。启用 Pero 后，旧 Token 仅代表 UIPM_LEGACY_OWNER_ID，而非全局管理员。未配置 Pero 时，未迁移的旧项目及旧 API 新建项目仍归兼容身份，不提供浏览器密钥登录。删除 Pero 配置不会令已归属真实用户的项目变成公开项目。
 - 旧项目迁移给配置的拥有者；新项目和复制后的项目归操作用户，复制不继承成员。
 - owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
 - 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
-- 原有签名资源 URL 属于短期访问凭证，已签发 URL 在有效期内仍可访问（包括旧的对象存储预签名 URL）；成员变更即时限制后续 API 和新的 URL 签发。
+- 新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。退出仅清理本应用 Cookie，不退出其他 Pero 应用的 SSO。
 
 ## 3. Docker 部署
 
