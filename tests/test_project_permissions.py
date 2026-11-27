@@ -31,8 +31,8 @@ class ProjectPermissionsTests(unittest.TestCase):
         self.set_actor(OWNER, "POST")
         self.project = main.api_create_project(main.ProjectCreate(name="project"))["id"]
 
-    def set_actor(self, uid, verb="GET"):
-        a = identity.actor.set(identity.Actor(uid))
+    def set_actor(self, uid, verb="GET", *, legacy=False):
+        a = identity.actor.set(identity.Actor(uid, legacy=legacy))
         m = identity.method.set(verb)
         self.addCleanup(identity.actor.reset, a)
         self.addCleanup(identity.method.reset, m)
@@ -62,6 +62,34 @@ class ProjectPermissionsTests(unittest.TestCase):
         main.api_remove_member(self.project, MEMBER)
         self.set_actor(MEMBER)
         self.assertEqual(main.api_projects(), [])
+
+    def test_legacy_token_retains_global_access(self):
+        self.set_actor(OTHER, "POST")
+        other_project = main.api_create_project(main.ProjectCreate(name="Other project"))["id"]
+        self.set_actor(OWNER, "GET")
+        self.assertEqual({p["id"] for p in main.api_projects()}, {self.project})
+
+        self.set_actor(OWNER, "GET", legacy=True)
+        self.assertEqual({p["id"] for p in main.api_projects()}, {self.project, other_project})
+        self.assertEqual(main.api_project(other_project)["permission"], "owner")
+        self.assertEqual(main.api_members(other_project)[0]["user_id"], OTHER)
+        self.set_actor(OWNER, "PUT", legacy=True)
+        main.api_set_member(other_project, MEMBER, main.MemberUpdate(permission="read"))
+        with main.db() as conn:
+            conn.execute(
+                """INSERT INTO pages(id, project_id, name, type, storage_backend,
+                   storage_prefix, entry_path, created_at)
+                   VALUES ('legacy-page', ?, 'Page', 'image', 'local', 'assets/b', 'b.png', ?)""",
+                (other_project, main.now_iso()),
+            )
+        token, _ = main.create_content_token("legacy-page")
+        self.assertFalse(token.startswith("v2."))
+        self.assertTrue(main.valid_content_token("legacy-page", token))
+        self.set_actor(OWNER, "POST", legacy=True)
+        self.assertEqual(main.api_create_project(main.ProjectCreate(name="Legacy project"))["owner_user_id"], OWNER)
+        self.set_actor(OWNER, "DELETE", legacy=True)
+        main.api_delete_project(other_project)
+        self.assertNotIn(other_project, {p["id"] for p in main.api_projects()})
 
     def test_scoped_content_url_revoked_with_membership(self):
         with main.db() as conn:

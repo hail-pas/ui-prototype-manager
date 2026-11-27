@@ -154,10 +154,10 @@ async def auth_middleware(request: Request, call_next):
             scheme, _, token = header.partition(" ")
             if scheme.lower() == "bearer" and token:
                 current = identity.Actor(identity.legacy_owner(), legacy=True) if valid_token(token) else await run_in_threadpool(identity.verify, token)
+        elif valid_token(request.cookies.get(TOKEN_COOKIE)):
+            current = identity.Actor(identity.legacy_owner(), legacy=True)
         elif pero_token:
             current = await run_in_threadpool(identity.verify, pero_token)
-        elif not wants_html(request) and valid_token(request.cookies.get(TOKEN_COOKIE)):
-            current = identity.Actor(identity.legacy_owner(), legacy=True)
         if current:
             if header is None and request.method not in {"GET", "HEAD", "OPTIONS"}:
                 origin = request.headers.get("origin")
@@ -693,12 +693,12 @@ def delete_overlay_asset(
 def create_content_token(page_id: str) -> tuple[str, int]:
     expires_at = int(time.time()) + CONTENT_TOKEN_TTL_SECONDS
     current = identity.actor.get()
-    if current:
+    if current and not current.legacy:
         subject = _b64encode(current.user_id.encode("utf-8"))
         message = f"uipm-content-v2:{page_id}:{expires_at}:{subject}".encode("utf-8")
         signature = hmac.new(token_secret(), message, hashlib.sha256).digest()
         return f"v2.{expires_at}.{subject}.{_b64encode(signature)}", expires_at
-    # Keep the original format for internal callers and pre-upgrade compatibility.
+    # Preserve legacy integration URLs and their original access semantics.
     message = f"uipm-content-v1:{page_id}:{expires_at}".encode("utf-8")
     signature = hmac.new(token_secret(), message, hashlib.sha256).digest()
     return f"{expires_at}.{_b64encode(signature)}", expires_at
@@ -1621,7 +1621,7 @@ def api_config():
 def api_projects():
     with db() as conn:
         current = identity.actor.get()
-        unrestricted = current is None
+        unrestricted = current is None or current.legacy
         uid = current.user_id if current else identity.legacy_owner()
         rows = conn.execute(
             """

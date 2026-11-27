@@ -93,11 +93,11 @@ UIPM_ACCESS_KEY=原有密钥
 ```
 
 - 浏览器访问 /login 自动跳转 Pero；回调交换访问 Token，服务端通过 /api/oauth2/introspect 检查 active、client_id、aud、iss、exp、token_type 和 sub。Token 过期后重新登录。
-- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。启用 Pero 后，旧 Token 仅代表 UIPM_LEGACY_OWNER_ID，而非全局管理员。未配置 Pero 时，未迁移的旧项目及旧 API 新建项目仍归兼容身份，不提供浏览器密钥登录。删除 Pero 配置不会令已归属真实用户的项目变成公开项目。
-- 旧项目迁移给配置的拥有者；新项目和复制后的项目归操作用户，复制不继承成员。
+- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。有效旧 Token 保留原来的全局访问权限，不受项目 owner / write / read 限制，可读写、删除所有项目及管理成员；不提供浏览器密钥登录入口。仅 Pero 用户受项目权限限制。请将 UIPM_ACCESS_KEY 和旧 Token 作为全局管理员凭据保管，不分发给普通用户。
+- 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份）。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
 - owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
 - 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
-- 新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。退出仅清理本应用 Cookie，不退出其他 Pero 应用的 SSO。
+- Pero 用户新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。旧 Token 签发的资源 URL 保持原格式和访问语义；升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。退出仅清理本应用 Cookie，不退出其他 Pero 应用的 SSO。
 
 ## 3. Docker 部署
 

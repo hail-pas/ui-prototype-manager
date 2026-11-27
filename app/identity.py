@@ -182,7 +182,8 @@ def role(conn, project_id: str, current: Actor | None = None) -> str | None:
     ).fetchone()
     if row is None:
         return None
-    return "owner" if row["owner_user_id"] == current.user_id else row["permission"]
+    # The pre-Pero shared access key remains a privileged integration credential.
+    return "owner" if current.legacy or row["owner_user_id"] == current.user_id else row["permission"]
 
 
 def require(conn, project_id: str, permission: str | None = None) -> str:
