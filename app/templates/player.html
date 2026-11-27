@@ -42,7 +42,7 @@
         <div class="player-menu-actions">
           <button id="backBtn" class="ghost-btn" type="button">← 返回</button>
           <button id="fullscreenBtn" class="ghost-btn" type="button" aria-pressed="false">进入全屏</button>
-          <a href="/project/{{ project.id }}" class="ghost-btn">退出预览</a>
+          <a href="{% if project.permission == 'read' %}/{% else %}/project/{{ project.id }}{% endif %}" class="ghost-btn">退出预览</a>
           <a href="/logout" class="ghost-btn">退出登录</a>
         </div>
         <nav class="player-nav" aria-label="页面导航">

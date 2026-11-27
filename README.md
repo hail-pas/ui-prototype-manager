@@ -23,10 +23,10 @@
 - 删除页面时自动清理所有相关交互，并清理底层资源
 - Preview 默认“返回”按钮
 - Preview 左侧可折叠/展开全部页面，点击直接跳转
-- **全站密钥登录**：通过后浏览器保存 HttpOnly Token Cookie 24 小时
+- **Pero 登录**：OIDC 授权码 + PKCE，服务端在线校验访问 Token；按项目分配 owner / write / read 权限
 - SQLite 元数据 + 本地持久化目录
 
-> v0.5.0 不提供旧数据兼容迁移。请直接删除旧 `data/` 后重新启动。
+> 升级时保留现有 data/；首次启用 Pero 前备份 SQLite，并配置历史项目拥有者 UUID。启动时自动补充项目权限字段与成员表，不删除项目或资源。
 
 ## 1. 本地启动
 
@@ -79,27 +79,25 @@ http://localhost:8080
 
 `UIPM_ACCESS_KEY` 为必填；未设置时服务不会启动。
 
-## 2. 密钥登录
+## 2. Pero 登录及项目权限
 
-```bash
-export UIPM_ACCESS_KEY='your-secret-key'
+在 Pero 创建 confidential OAuth 客户端，启用 authorization_code、openid，登记实际回调 URI。按 Pero 应用规则启用个人用户访问。配置：
+
+```dotenv
+UIPM_PERO_ISSUER=https://accounts.example.com
+UIPM_PERO_CLIENT_ID=uipm
+UIPM_PERO_CLIENT_SECRET=your-client-secret
+UIPM_PERO_REDIRECT_URI=https://prototype.example.com/auth/callback
+UIPM_LEGACY_OWNER_ID=实际拥有者的Pero用户UUID
+UIPM_ACCESS_KEY=原有密钥
 ```
 
-除登录页和静态资源外，业务页面/API 都要求有效 Token。
-
-登录流程：
-
-1. 输入访问密钥；
-2. 服务端校验密钥并生成 HMAC 签名 Token；
-3. Token 写入 `HttpOnly` Cookie；
-4. Cookie `Max-Age=86400`，最长有效 24 小时；
-5. Token 过期、签名错误或服务端密钥更换后，需要重新登录。
-
-HTTPS 部署建议：
-
-```bash
-export UIPM_COOKIE_SECURE=true
-```
+- 浏览器访问 /login 自动跳转 Pero；回调交换访问 Token，服务端通过 /api/oauth2/introspect 检查 active、client_id、aud、iss、exp、token_type 和 sub。Token 过期后重新登录。
+- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。启用 Pero 后，旧 Token 仅代表 UIPM_LEGACY_OWNER_ID，而非全局管理员。未配置 Pero 时保留原 API 全局访问行为，但不提供浏览器密钥登录。
+- 旧项目迁移给配置的拥有者；新项目和复制后的项目归操作用户，复制不继承成员。
+- owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
+- 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
+- 原有签名资源 URL 属于短期访问凭证，已签发 URL 在有效期内仍可访问（包括旧的对象存储预签名 URL）；成员变更即时限制后续 API 和新的 URL 签发。
 
 ## 3. Docker 部署
 
@@ -244,7 +242,7 @@ home 与 HOME 视为重复
 
 ## 6. 使用流程
 
-1. 输入密钥登录。
+1. 使用 Pero 登录。
 2. 新建项目。
 3. 选择上传存储位置：本地 / S3。
 4. 选择一个或多个 HTML / 图片。

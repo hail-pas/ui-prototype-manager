@@ -348,8 +348,8 @@ def api_duplicate_project(project_id: str, payload: ProjectDuplicateRequest):
 
         with core.db() as conn:
             conn.execute(
-                "INSERT INTO projects(id, name, created_at) VALUES (?, ?, ?)",
-                (new_project_id, new_name, core.now_iso()),
+                "INSERT INTO projects(id, name, created_at, owner_user_id) VALUES (?, ?, ?, ?)",
+                (new_project_id, new_name, core.now_iso(), core.identity.owner_for_new_project()),
             )
 
             for page in copied_pages:

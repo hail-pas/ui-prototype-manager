@@ -19,6 +19,7 @@
       <div class="topbar-actions">
         <label class="storage-picker" title="选择本次上传的资源存储位置"><span>存储</span><select id="storageSelect"><option value="local">本地</option></select></label>
         <label class="upload-btn">＋ 上传页面<input id="fileInput" type="file" multiple accept=".html,.htm,.zip,.png,.jpg,.jpeg,.webp,.gif,.mp4,.webm" hidden /></label>
+        {% if project.permission == "owner" %}<button class="ghost-btn" id="projectMembersBtn" type="button">权限管理</button>{% endif %}
         <a class="primary-btn" href="/project/{{ project.id }}/play" target="_blank">▶ 预览</a>
         <a class="ghost-btn" href="/logout">退出登录</a>
       </div>
@@ -147,5 +148,19 @@
   <script src="/static/page-actions.js?v=20260906-styled-dialogs"></script>
   <script src="/static/editor-media.js?v=20260906-styled-dialogs"></script>
   <script src="/static/html-interaction-layer.js?v=20260906-overlay-interactions-v2"></script>
+  {% if project.permission == "owner" %}
+  <dialog id="projectMembersDialog" class="dialog">
+    <form id="projectMembersForm">
+      <h2>项目权限管理</h2>
+      <p>输入 Pero 用户 ID（UUID），分配阅读或编辑权限。</p>
+      <div id="projectMembersList"></div>
+      <label>用户 ID<input id="memberUserId" required placeholder="Pero 用户 UUID" /></label>
+      <label>权限<select id="memberPermission"><option value="read">只读</option><option value="write">读写</option></select></label>
+      <p id="projectMembersError" role="status"></p>
+      <div class="dialog-actions"><button class="ghost-btn" id="closeMembersBtn" type="button">关闭</button><button class="primary-btn" type="submit">保存权限</button></div>
+    </form>
+  </dialog>
+  <script src="/static/project-members.js"></script>
+  {% endif %}
 </body>
 </html>
