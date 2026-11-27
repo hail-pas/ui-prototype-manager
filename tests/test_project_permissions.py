@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import tempfile
 import unittest
+from http.cookies import SimpleCookie
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import HTTPException
 
-from app import identity, main
+from app import identity, main, preview_bridge
 
 OWNER = "0e4d2762-034e-4ad1-99e0-6de50c997d1a"
 MEMBER = "3e58de7e-e79c-4a2a-8216-3dc614664006"
@@ -115,6 +119,116 @@ class ProjectPermissionsTests(unittest.TestCase):
         main.init_db()
         with main.db() as conn:
             self.assertEqual(conn.execute("SELECT owner_user_id FROM projects WHERE id = 'old'").fetchone()[0], OWNER)
+
+    def http(self, path, *, cookies=None):
+        # Exercise actual ASGI routing/middleware without another dependency.
+        async def run():
+            url = urlsplit(path)
+            sent = []
+            first = True
+            wait = asyncio.Event()
+            headers = [(b"host", b"uipm.example")]
+            if cookies:
+                headers.append((b"cookie", cookies.encode("ascii")))
+
+            async def receive():
+                nonlocal first
+                if first:
+                    first = False
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await wait.wait()
+
+            async def send(message):
+                sent.append(message)
+
+            a = identity.actor.set(None)
+            m = identity.method.set("GET")
+            try:
+                await main.app({
+                    "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "http_version": "1.1", "method": "GET", "scheme": "https",
+                    "server": ("uipm.example", 443), "client": ("127.0.0.1", 12345),
+                    "root_path": "", "path": url.path, "raw_path": url.path.encode(),
+                    "query_string": url.query.encode(), "headers": headers,
+                }, receive, send)
+            finally:
+                identity.actor.reset(a)
+                identity.method.reset(m)
+            start = next(message for message in sent if message["type"] == "http.response.start")
+            result_headers = {}
+            for key, value in start["headers"]:
+                result_headers.setdefault(key.decode(), []).append(value.decode())
+            body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+            return start["status"], result_headers, body
+
+        return asyncio.run(run())
+
+    def test_external_preview_and_bridge_compatibility(self):
+        with main.db() as conn:
+            conn.execute(
+                """INSERT INTO pages(id, project_id, name, type, storage_backend,
+                   storage_prefix, entry_path, created_at)
+                   VALUES ('preview-page', ?, 'Page', 'image', 'local', 'assets/c', 'c.png', ?)""",
+                (self.project, main.now_iso()),
+            )
+        self.set_actor(OWNER, "PUT")
+        main.api_set_member(self.project, MEMBER, main.MemberUpdate(permission="read"))
+        target = f"/project/{self.project}/play?page=preview-page&source=external%2Fsystem"
+        legacy = f"{main.TOKEN_COOKIE}={main.create_token()}"
+        status, _, body = self.http(target, cookies=legacy)
+        self.assertEqual(status, 200)
+        self.assertIn(b"preview-bridge-player.js", body)
+        status, _, body = self.http("/api/pages/preview-page/bridge-url", cookies=legacy)
+        self.assertEqual(status, 200)
+        bridge_url = json.loads(body)["bridge_url"]
+        self.assertTrue(bridge_url.endswith(preview_bridge.create_bridge_token(self.project, "preview-page")))
+        # Existing external links deliberately work without auth cookies.
+        status, headers, body = self.http(bridge_url)
+        self.assertEqual((status, body), (204, b""))
+        self.assertTrue(any("uipm_preview_bridge=" in cookie for cookie in headers["set-cookie"]))
+        self.assertEqual(self.http(bridge_url + "invalid")[0], 404)
+        self.assertEqual(self.http("/api/pages/preview-page/bridge-url")[0], 401)
+        pero = f"{identity.PERO_COOKIE}=pero-access"
+        with patch.object(identity, "verify", return_value=identity.Actor(MEMBER)):
+            self.assertEqual(self.http(target, cookies=pero)[0], 200)
+            status, _, body = self.http("/api/pages/preview-page/bridge-url", cookies=pero)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["bridge_url"], bridge_url)
+            status, headers, _ = self.http(f"/project/{self.project}?page=preview-page", cookies=pero)
+            self.assertEqual(status, 303)
+            self.assertEqual(headers["location"][0], f"/project/{self.project}/play?page=preview-page")
+        with patch.object(identity, "verify", return_value=identity.Actor(OTHER)):
+            self.assertEqual(self.http(target, cookies=pero)[0], 404)
+            self.assertEqual(self.http("/api/pages/preview-page/bridge-url", cookies=pero)[0], 404)
+
+    def test_pero_login_preserves_external_preview_target_in_parallel_tabs(self):
+        target = f"/project/{self.project}/play?page=page-a&source=external%2Fsystem"
+        second = f"/project/{self.project}/play?page=page-b"
+        env = {"UIPM_PERO_CLIENT_ID": "uipm", "UIPM_PERO_CLIENT_SECRET": "secret",
+               "UIPM_PERO_REDIRECT_URI": "https://uipm.example/auth/callback"}
+        with patch.dict(os.environ, env):
+            flows = []
+            jar = SimpleCookie()
+            for url in (target, second):
+                status, headers, _ = self.http(url)
+                self.assertEqual(status, 303)
+                login_url = headers["location"][0]
+                self.assertEqual(parse_qs(urlsplit(login_url).query)["next"][0], url)
+                status, headers, _ = self.http(login_url)
+                self.assertEqual(status, 303)
+                state = parse_qs(urlsplit(headers["location"][0]).query)["state"][0]
+                jar.load(headers["set-cookie"][0])
+                flows.append((state, url))
+            self.assertEqual(len(jar), 2)
+            cookie_header = "; ".join(f"{key}={morsel.coded_value}" for key, morsel in jar.items())
+            with patch.object(identity, "post", return_value={"access_token": "access", "expires_in": 3600}), patch.object(identity, "verify", return_value=identity.Actor(OWNER)):
+                for state, url in flows:
+                    callback = "/auth/callback?" + urlencode({"state": state, "code": "code"})
+                    status, headers, _ = self.http(callback, cookies=cookie_header)
+                    self.assertEqual(status, 303)
+                    self.assertEqual(headers["location"][0], url)
+                    self.assertTrue(any("uipm_pero=access" in cookie for cookie in headers["set-cookie"]))
+                self.assertEqual(self.http("/auth/callback?state=invalid&code=code", cookies=cookie_header)[0], 400)
 
     def test_introspection_rejects_wrong_client_and_refresh_token(self):
         valid = {"active": True, "client_id": "uipm", "aud": "uipm", "iss": "https://pero.example",

@@ -9,7 +9,7 @@ const copyConfirm=document.getElementById('confirmProjectCopyBtn');
 let copyTarget=null;
 document.getElementById('newProjectBtn').addEventListener('click',()=>{dialog.showModal();setTimeout(()=>nameInput.focus(),0);});
 document.getElementById('cancelProjectBtn').addEventListener('click',()=>dialog.close());
-function esc(s=''){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+function esc(s=''){const d=document.createElement('div');d.textContent=s;return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function goLogin(){location.href=`/login?next=${encodeURIComponent(location.pathname+location.search)}`;}
 function formatCreatedAt(value){const date=new Date(value);if(Number.isNaN(date.getTime()))return value||'';return new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(date);}
 async function api(url,options={}){const res=await fetch(url,options);if(res.status===401){goLogin();throw new Error('登录已过期');}if(!res.ok){let m='操作失败';try{m=(await res.json()).detail||m}catch{}throw new Error(m);}return res.json();}
@@ -27,4 +27,3 @@ copyCancel.addEventListener('click',()=>{copyTarget=null;copyDialog.close();});
 copyDialog.addEventListener('cancel',()=>{copyTarget=null;});
 copyConfirm.addEventListener('click',async()=>{if(!copyTarget)return;copyConfirm.disabled=true;try{await api(`/api/projects/${copyTarget.id}/duplicate`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:`${copyTarget.name} copy`})});copyTarget=null;copyDialog.close();await loadProjects();}catch(err){alert(err.message);}finally{copyConfirm.disabled=false;}});
 
-api('/api/auth/me').then(({user_id})=>{document.getElementById('currentUser').textContent=user_id;}).catch(()=>{});

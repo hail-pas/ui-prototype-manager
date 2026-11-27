@@ -150,16 +150,16 @@ async def auth_middleware(request: Request, call_next):
     header = request.headers.get("authorization")
     pero_token = request.cookies.get(identity.PERO_COOKIE)
     try:
-        if header is not None:
-            scheme, _, token = header.partition(" ")
-            if scheme.lower() == "bearer" and token:
+        scheme, _, token = (header or "").partition(" ")
+        if scheme.lower() == "bearer":
+            if token:
                 current = identity.Actor(identity.legacy_owner(), legacy=True) if valid_token(token) else await run_in_threadpool(identity.verify, token)
         elif valid_token(request.cookies.get(TOKEN_COOKIE)):
             current = identity.Actor(identity.legacy_owner(), legacy=True)
         elif pero_token:
             current = await run_in_threadpool(identity.verify, pero_token)
         if current:
-            if header is None and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if scheme.lower() != "bearer" and not current.legacy and request.method not in {"GET", "HEAD", "OPTIONS"}:
                 origin = request.headers.get("origin")
                 public_url = urlsplit(identity.setting("REDIRECT_URI"))
                 expected_origin = (
@@ -1531,6 +1531,12 @@ def store_uploaded_page(
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
+    next_url = identity.safe_next(request.query_params.get("next", "/"))
+    if valid_token(request.cookies.get(TOKEN_COOKIE)):
+        return RedirectResponse(next_url, status_code=303)
+    pero_token = request.cookies.get(identity.PERO_COOKIE)
+    if pero_token and identity.verify(pero_token):
+        return RedirectResponse(next_url, status_code=303)
     return identity.login(request)
 
 
@@ -1561,7 +1567,6 @@ def logout():
     response = RedirectResponse("/signed-out", status_code=303)
     response.delete_cookie(TOKEN_COOKIE, path="/")
     response.delete_cookie(identity.PERO_COOKIE, path="/")
-    response.delete_cookie(identity.FLOW_COOKIE, path="/auth/callback")
     return response
 
 
@@ -1572,7 +1577,11 @@ def signed_out(request: Request):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    return templates.TemplateResponse(request=request, name="index.html")
+    current = identity.actor.get()
+    return templates.TemplateResponse(
+        request=request, name="index.html",
+        context={"user_id": current.user_id if current and not current.legacy else ""},
+    )
 
 
 @app.get("/project/{project_id}", response_class=HTMLResponse)
@@ -1581,7 +1590,10 @@ def editor(request: Request, project_id: str):
     with db() as conn:
         project["permission"] = identity.require(conn, project_id, "read")
     if project["permission"] == "read":
-        return RedirectResponse(f"/project/{project_id}/play", status_code=303)
+        target = f"/project/{project_id}/play"
+        if request.url.query:
+            target += "?" + request.url.query
+        return RedirectResponse(target, status_code=303)
     return templates.TemplateResponse(request=request, name="editor.html", context={"project": project})
 
 

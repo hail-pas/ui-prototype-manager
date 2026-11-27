@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -131,8 +132,8 @@ def login(request: WebRequest):
         "response_type": "code", "scope": "openid", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256",
     }), status_code=303)
-    # State and verifier are held in an HttpOnly same-site browser cookie.
-    response.set_cookie(FLOW_COOKIE, json.dumps([state, verifier, next_url]), max_age=600,
+    # Each authorization attempt retains its own return path, even across tabs.
+    response.set_cookie(f"{FLOW_COOKIE}_{state}", json.dumps([state, verifier, next_url]), max_age=600,
                         httponly=True, secure=cookie_secure(), samesite="lax", path="/auth/callback")
     return response
 
@@ -140,9 +141,13 @@ def login(request: WebRequest):
 def callback(request: WebRequest):
     if not configured():
         raise HTTPException(503, "Pero login is not configured")
+    requested_state = request.query_params.get("state", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", requested_state):
+        raise HTTPException(400, "Invalid or expired login request")
+    cookie_name = f"{FLOW_COOKIE}_{requested_state}"
     try:
-        state, verifier, next_url = json.loads(request.cookies.get(FLOW_COOKIE, ""))
-        if not secrets.compare_digest(state, request.query_params.get("state", "")):
+        state, verifier, next_url = json.loads(request.cookies.get(cookie_name, ""))
+        if not secrets.compare_digest(state, requested_state):
             raise ValueError()
         code = request.query_params["code"]
     except (ValueError, KeyError, TypeError):
@@ -160,7 +165,7 @@ def callback(request: WebRequest):
     response = RedirectResponse(safe_next(next_url), status_code=303)
     response.set_cookie(PERO_COOKIE, token, max_age=expires, httponly=True,
                         secure=cookie_secure(), samesite="lax", path="/")
-    response.delete_cookie(FLOW_COOKIE, path="/auth/callback")
+    response.delete_cookie(cookie_name, path="/auth/callback")
     response.delete_cookie("uipm_token", path="/")
     return response
 

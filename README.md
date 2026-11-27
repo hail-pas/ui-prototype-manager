@@ -97,6 +97,7 @@ UIPM_ACCESS_KEY=原有密钥
 - 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份）。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
 - owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
 - 项目详情的权限管理通过 Pero 用户 UUID 添加、修改、移除成员。可在首页查看自己的 UUID，供其他项目拥有者授权。
+- 原有预览深链接 `/project/{project_id}/play?page={page_id}` 保持不变；未登录时经 Pero 登录后回到原链接（包括 page 参数），已有有效旧 Cookie 时无需 Pero。外部网页回到当前预览的 Bridge URL（`/api/pages/{page_id}/bridge-url` 返回的稳定签名链接）保持原有格式、204 响应及短期导航 Cookie，不是登录凭据，不授予项目或资源访问权限。Pero 用户生成 Bridge URL 时仍需具有目标项目的读取权限。
 - Pero 用户新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。旧 Token 签发的资源 URL 保持原格式和访问语义；升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。退出仅清理本应用 Cookie，不退出其他 Pero 应用的 SSO。
 
 ## 3. Docker 部署
