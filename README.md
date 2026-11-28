@@ -23,14 +23,16 @@
 - 删除页面时自动清理所有相关交互，并清理底层资源
 - Preview 默认“返回”按钮
 - Preview 左侧可折叠/展开全部页面，点击直接跳转
-- **全站密钥登录**：通过后浏览器保存 HttpOnly Token Cookie 24 小时
+- **Pero 登录**：OIDC 授权码 + PKCE，服务端在线校验访问 Token；按项目分配 owner / write / read 权限
 - SQLite 元数据 + 本地持久化目录
 
-> v0.5.0 不提供旧数据兼容迁移。请直接删除旧 `data/` 后重新启动。
+> **从旧版本升级：** 保留现有 data/、对象存储配置和原 UIPM_ACCESS_KEY，不删除数据库或重新上传资源。升级前备份 SQLite 数据库，配置 Pero 客户端及历史项目拥有者 UUID（见第 2 节）。原密钥不可随意更换，否则旧登录 Token、资源 URL 和稳定的 Preview Bridge URL 将失效。
+>
+> 新版本启动时自动补充项目权限字段与成员表，现有项目 ID、页面 ID、交互和资源保持不变。未配置 Pero 时，旧 Token 接口和已有有效 Cookie 仍能使用，但没有新浏览器登录入口；因此面向浏览器的部署应在升级前准备好 Pero 配置。
 
 ## 1. 本地启动
 
-要求：Python 3.11+、uv。
+要求：Python 3.11+、uv。需要通过浏览器使用时，先设置第 2 节的 Pero 环境变量；以下仅展示原有启动命令。
 
 ### 方式 A：在项目目录直接运行
 
@@ -79,27 +81,30 @@ http://localhost:8080
 
 `UIPM_ACCESS_KEY` 为必填；未设置时服务不会启动。
 
-## 2. 密钥登录
+## 2. Pero 登录及项目权限
 
-```bash
-export UIPM_ACCESS_KEY='your-secret-key'
+在 Pero 创建 confidential OAuth 客户端，启用 `authorization_code` 和 `openid profile`，登记实际回调 URI。应用选择 personal（个人）访问模式，不需要在 UIPM 中存储或处理租户 ID。配置：
+
+```dotenv
+UIPM_PERO_ISSUER=https://accounts.example.com
+UIPM_PERO_CLIENT_ID=uipm
+UIPM_PERO_CLIENT_SECRET=your-client-secret
+UIPM_PERO_REDIRECT_URI=https://prototype.example.com/auth/callback
+UIPM_LEGACY_OWNER_ID=实际拥有者的Pero用户UUID
+UIPM_ACCESS_KEY=原有密钥
 ```
 
-除登录页和静态资源外，业务页面/API 都要求有效 Token。
-
-登录流程：
-
-1. 输入访问密钥；
-2. 服务端校验密钥并生成 HMAC 签名 Token；
-3. Token 写入 `HttpOnly` Cookie；
-4. Cookie `Max-Age=86400`，最长有效 24 小时；
-5. Token 过期、签名错误或服务端密钥更换后，需要重新登录。
-
-HTTPS 部署建议：
-
-```bash
-export UIPM_COOKIE_SECURE=true
-```
+- 浏览器访问 /login 自动跳转 Pero；回调交换访问 Token，服务端通过 /api/oauth2/introspect 检查 active、client_id、aud、iss、exp、token_type 和 sub。Token 过期后重新登录。
+- 保留 POST /api/auth/login（原请求和 Cookie 响应）及旧 HMAC Token，API 也支持 Authorization: Bearer。有效旧 Token 保留原来的全局访问权限，不受项目 owner / write / read 限制，可读写、删除所有项目及管理成员；不提供浏览器密钥登录入口。仅 Pero 用户受项目权限限制。请将 UIPM_ACCESS_KEY 和旧 Token 作为全局管理员凭据保管，不分发给普通用户。
+- 旧项目迁移给 UIPM_LEGACY_OWNER_ID 指定的拥有者；旧 Token 新建或复制的项目同样归该用户（未配置 Pero 时使用兼容身份，后续首次配置自动补齐）。已经归属真实用户的项目不会因重启或更改此配置而被重新分配，因此首次升级前请确认 UUID。Pero 用户新建或复制的项目归操作用户，复制不继承成员。
+- owner 可读写、删除项目、管理成员；write 可编辑项目、页面、资源、交互；read 可访问项目预览及读取 API。项目列表仅显示有权限的项目。
+- 首页显示当前 Pero 账号的头像、昵称和用户名。此前仅授权 `openid` 的会话需退出后通过 Pero 重新登录，以取得 `profile` 声明。
+- 项目权限管理支持选中多位用户，为每人分别选择只读或读写，再一次保存。现有成员可从项目列表选入，新成员需输入完整的 Pero 用户名查找并从下拉结果中选中。
+- 在拥有者一行点击「转移拥有权」，在独立弹窗中选择一位新拥有者并确认。转移后原拥有者保留读写权限，新拥有者可以管理成员和删除项目。
+- 跨用户资料、添加成员和转移拥有权依赖 Pero 的账户同步能力。该 confidential 客户端须由 Pero 超级管理员启用账户生命周期同步并配置有效接收地址，且允许 `profile` scope。UIPM 使用新版 `/api/accounts/sync` 的 `username` 参数按完整用户名查询本应用下的有效账号，忽略大小写。`sub` 参数用于读取已知成员资料和写入前复核目标资格。目录不可用时仍可修改或移除已知项目成员。
+- 原有预览深链接 `/project/{project_id}/play?page={page_id}` 保持不变；未登录时经 Pero 登录后回到原链接（包括 page 参数），已有有效旧 Cookie 时无需 Pero。外部网页回到当前预览的 Bridge URL（`/api/pages/{page_id}/bridge-url` 返回的稳定签名链接）保持原有格式、204 响应及短期导航 Cookie，不是登录凭据，不授予项目或资源访问权限。Pero 用户生成 Bridge URL 时仍需具有目标项目的读取权限。
+- Pero 用户新签发的应用资源 URL 绑定用户与页面/元素，读取时复核项目权限（包含成员移除），浏览器缓存需重新验证。旧 Token 签发的资源 URL 保持原格式和访问语义；升级前的旧签名 URL 和已签发的 S3/OSS 直读 URL 仍遵循原有效期；无法撤回已下载的数据。
+- 退出登录后，当前浏览器访问受保护页面会先看到「已退出」页。点击「重新登录」后，Pero 会要求重新认证，成功后返回原页面。退出的作用范围为当前应用的浏览器会话。
 
 ## 3. Docker 部署
 
@@ -107,11 +112,7 @@ export UIPM_COOKIE_SECURE=true
 cp .env.example .env
 ```
 
-至少修改：
-
-```dotenv
-UIPM_ACCESS_KEY=your-secret-key
-```
+新部署设置 UIPM_ACCESS_KEY，升级保留原值；浏览器登录需同时配置第 2 节的 Pero 参数和拥有者 UUID。原有数据目录及 S3/OSS 设置保持不变。
 
 然后：
 
@@ -244,7 +245,7 @@ home 与 HOME 视为重复
 
 ## 6. 使用流程
 
-1. 输入密钥登录。
+1. 使用 Pero 登录。
 2. 新建项目。
 3. 选择上传存储位置：本地 / S3。
 4. 选择一个或多个 HTML / 图片。
@@ -308,6 +309,6 @@ Project
 
 ## 9. 当前边界
 
-ZIP 页面包必须在根目录或唯一的单层包装目录中包含 `index.html`，且一个 ZIP 只包含一个 HTML 文件；包内相对 CSS/JS/图片/字体/音视频资源会保留目录结构。暂不支持以 `/` 开头的站点根路径、多 HTML 文档页面包、HTML/CSS/JS 编辑、组件拖拽、页面排序、多人账号、复杂权限、版本控制、条件跳转、动画转场、跨项目跳转、S3 Bucket 自动创建。
+ZIP 页面包必须在根目录或唯一的单层包装目录中包含 `index.html`，且一个 ZIP 只包含一个 HTML 文件；包内相对 CSS/JS/图片/字体/音视频资源会保留目录结构。暂不支持以 `/` 开头的站点根路径、多 HTML 文档页面包、HTML/CSS/JS 编辑、组件拖拽、页面排序、用户目录同步、复杂角色权限、版本控制、条件跳转、动画转场、跨项目跳转、S3 Bucket 自动创建。
 
 上传 HTML 使用 `sandbox="allow-scripts"` iframe。如果未来允许不可信外部用户上传 HTML，建议增加独立资源域、HTML 清洗和更严格 CSP。外部网页是否能在 Preview 中显示由目标站点的 `X-Frame-Options`、CSP `frame-ancestors` 等安全策略决定；被阻止时应用不会绕过目标站点限制。

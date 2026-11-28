@@ -28,7 +28,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, Response, Uploa
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.object_storage import (
@@ -37,6 +37,7 @@ from app.object_storage import (
     object_storage_settings,
 )
 from app.page_management import router as page_management_router
+from app import identity
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = BASE_DIR / "app"
@@ -140,21 +141,57 @@ def wants_html(request: Request) -> bool:
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
     public = (
-        path == "/login"
-        or path == "/api/auth/login"
-        or path == "/health"
-        or path.startswith("/static/")
-        or path.startswith("/content/")
-        or path.startswith("/overlay-content/")
+        path in {"/login", "/auth/callback", "/api/auth/login", "/logout", "/signed-out", "/health"}
+        or path.startswith(("/static/", "/content/", "/overlay-content/"))
     )
-    if public or valid_token(request.cookies.get(TOKEN_COOKIE)):
-        return await call_next(request)
+    if public:
+        response = await call_next(request)
+        if path in {"/login", "/auth/callback", "/api/auth/login", "/logout", "/signed-out"}:
+            response.headers["Cache-Control"] = "no-store"
+        return response
+    current = None
+    header = request.headers.get("authorization")
+    pero_token = request.cookies.get(identity.PERO_COOKIE)
+    try:
+        scheme, _, token = (header or "").partition(" ")
+        if scheme.lower() == "bearer":
+            if token:
+                current = identity.Actor(identity.legacy_owner(), legacy=True) if valid_token(token) else await run_in_threadpool(identity.verify, token)
+        elif valid_token(request.cookies.get(TOKEN_COOKIE)):
+            current = identity.Actor(identity.legacy_owner(), legacy=True)
+        elif pero_token and not request.cookies.get(identity.SIGNED_OUT_COOKIE):
+            current = await run_in_threadpool(identity.verify, pero_token)
+        if current:
+            if scheme.lower() != "bearer" and not current.legacy and request.method not in {"GET", "HEAD", "OPTIONS"}:
+                origin = request.headers.get("origin")
+                public_url = urlsplit(identity.setting("REDIRECT_URI"))
+                expected_origin = (
+                    f"{public_url.scheme}://{public_url.netloc}"
+                    if identity.configured() else str(request.base_url).rstrip("/")
+                )
+                if request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin != expected_origin):
+                    return JSONResponse({"detail": "Cross-origin request rejected"}, status_code=403)
+            a = identity.actor.set(current)
+            m = identity.method.set(request.method)
+            try:
+                response = await call_next(request)
+                response.headers["Cache-Control"] = "no-store"
+                return response
+            finally:
+                identity.method.reset(m)
+                identity.actor.reset(a)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     if wants_html(request):
         target = request.url.path
         if request.url.query:
             target += "?" + request.url.query
-        return RedirectResponse(url=f"/login?next={quote(target, safe='')}", status_code=303)
-    return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        return RedirectResponse(
+            url=f"/login?next={quote(target, safe='')}", status_code=303,
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse({"detail": "Authentication required"}, status_code=401,
+                        headers={"Cache-Control": "no-store"})
 
 
 def db() -> sqlite3.Connection:
@@ -311,7 +348,8 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                owner_user_id TEXT NOT NULL DEFAULT '__legacy__'
             );
 
             CREATE TABLE IF NOT EXISTS pages (
@@ -402,6 +440,10 @@ def init_db() -> None:
                 ON overlays(page_id, z_index, created_at);
             """
         )
+        # Serialize the schema check/ALTER with other startup processes.
+        # The existing database and its project IDs remain in place.
+        conn.execute("BEGIN IMMEDIATE")
+        identity.migrate(conn)
         ensure_overlay_url_schema(conn)
         ensure_interaction_external_schema(conn)
         conn.execute("PRAGMA optimize")
@@ -416,13 +458,14 @@ def init_db() -> None:
         }
         if not required_columns.issubset(page_columns):
             raise RuntimeError(
-                f"Database schema is incompatible; remove {DB_PATH} and restart"
+                f"Database schema is incompatible: {DB_PATH}. Keep a backup and upgrade from a supported schema."
             )
 
 
 @app.on_event("startup")
 def startup() -> None:
     access_key()
+    identity.validate_config()
     object_storage_settings().validate()
     init_db()
 
@@ -434,24 +477,27 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 def get_project(project_id: str) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Project not found")
+        if not row:
+            raise HTTPException(404, "Project not found")
+        identity.require(conn, project_id)
     return row_to_dict(row)
 
 
 def get_page(page_id: str) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM pages WHERE id = ?", (page_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Page not found")
+        if not row:
+            raise HTTPException(404, "Page not found")
+        identity.require(conn, row["project_id"])
     return row_to_dict(row)
 
 
 def get_interaction(interaction_id: str) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM interactions WHERE id = ?", (interaction_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Interaction not found")
+        if not row:
+            raise HTTPException(404, "Interaction not found")
+        identity.require(conn, row["project_id"])
     item = row_to_dict(row)
     item["payload"] = json.loads(item.pop("payload_json"))
     return item
@@ -460,8 +506,9 @@ def get_interaction(interaction_id: str) -> dict[str, Any]:
 def get_overlay(overlay_id: str) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM overlays WHERE id = ?", (overlay_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Overlay not found")
+        if not row:
+            raise HTTPException(404, "Overlay not found")
+        identity.require(conn, row["project_id"])
     return row_to_dict(row)
 
 
@@ -656,6 +703,13 @@ def delete_overlay_asset(
 
 def create_content_token(page_id: str) -> tuple[str, int]:
     expires_at = int(time.time()) + CONTENT_TOKEN_TTL_SECONDS
+    current = identity.actor.get()
+    if current and not current.legacy:
+        subject = _b64encode(current.user_id.encode("utf-8"))
+        message = f"uipm-content-v2:{page_id}:{expires_at}:{subject}".encode("utf-8")
+        signature = hmac.new(token_secret(), message, hashlib.sha256).digest()
+        return f"v2.{expires_at}.{subject}.{_b64encode(signature)}", expires_at
+    # Preserve legacy integration URLs and their original access semantics.
     message = f"uipm-content-v1:{page_id}:{expires_at}".encode("utf-8")
     signature = hmac.new(token_secret(), message, hashlib.sha256).digest()
     return f"{expires_at}.{_b64encode(signature)}", expires_at
@@ -665,14 +719,31 @@ def valid_content_token(page_id: str, token: str) -> bool:
     if "." not in token:
         return False
     try:
-        expires_raw, signature_raw = token.split(".", 1)
+        scoped = token.startswith("v2.")
+        if scoped:
+            _, expires_raw, subject, signature_raw = token.split(".")
+        else:
+            expires_raw, signature_raw = token.split(".", 1)
         expires_at = int(expires_raw)
         now = int(time.time())
         if now >= expires_at or expires_at > now + CONTENT_TOKEN_TTL_SECONDS + 60:
             return False
-        message = f"uipm-content-v1:{page_id}:{expires_at}".encode("utf-8")
+        message = (
+            f"uipm-content-v2:{page_id}:{expires_at}:{subject}" if scoped
+            else f"uipm-content-v1:{page_id}:{expires_at}"
+        ).encode("utf-8")
         expected = hmac.new(token_secret(), message, hashlib.sha256).digest()
-        return hmac.compare_digest(expected, _b64decode(signature_raw))
+        if not hmac.compare_digest(expected, _b64decode(signature_raw)):
+            return False
+        if not scoped:
+            return True
+        uid = _b64decode(subject).decode("utf-8")
+        with db() as conn:
+            if page_id.startswith("overlay:"):
+                row = conn.execute("SELECT project_id FROM overlays WHERE id = ?", (page_id[8:],)).fetchone()
+            else:
+                row = conn.execute("SELECT project_id FROM pages WHERE id = ?", (page_id,)).fetchone()
+            return row is not None and identity.role(conn, row["project_id"], identity.Actor(uid)) is not None
     except Exception:
         return False
 
@@ -1471,14 +1542,27 @@ def store_uploaded_page(
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
+    next_url = identity.safe_next(request.query_params.get("next", "/"))
     if valid_token(request.cookies.get(TOKEN_COOKIE)):
-        return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(request=request, name="login.html")
+        return RedirectResponse(next_url, status_code=303)
+    if request.cookies.get(identity.SIGNED_OUT_COOKIE):
+        if request.query_params.get("reauth") == "1":
+            return identity.login(request)
+        return RedirectResponse(f"/signed-out?next={quote(next_url, safe='')}", status_code=303)
+    pero_token = request.cookies.get(identity.PERO_COOKIE)
+    if pero_token and identity.verify(pero_token):
+        return RedirectResponse(next_url, status_code=303)
+    return identity.login(request)
+
+
+@app.get("/auth/callback")
+def pero_callback(request: Request):
+    return identity.callback(request)
 
 
 @app.post("/api/auth/login")
 def api_login(payload: LoginRequest):
-    if not hmac.compare_digest(payload.key, access_key()):
+    if not hmac.compare_digest(payload.key.encode("utf-8"), access_key().encode("utf-8")):
         raise HTTPException(401, "密钥错误")
     response = JSONResponse({"ok": True, "expires_in": TOKEN_TTL_SECONDS})
     response.set_cookie(
@@ -1495,25 +1579,56 @@ def api_login(payload: LoginRequest):
 
 @app.get("/logout")
 def logout():
-    response = RedirectResponse("/login", status_code=303)
+    response = RedirectResponse("/signed-out", status_code=303)
     response.delete_cookie(TOKEN_COOKIE, path="/")
+    response.delete_cookie(identity.PERO_COOKIE, path="/")
+    response.set_cookie(identity.SIGNED_OUT_COOKIE, secrets.token_urlsafe(32), path="/", httponly=True,
+                        secure=identity.cookie_secure(), samesite="lax")
     return response
+
+
+@app.get("/signed-out", response_class=HTMLResponse)
+def signed_out(request: Request):
+    next_url = identity.safe_next(request.query_params.get("next", "/"))
+    return templates.TemplateResponse(
+        request=request, name="signed-out.html",
+        context={"login_url": f"/login?reauth=1&next={quote(next_url, safe='')}"},
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    return templates.TemplateResponse(request=request, name="index.html")
+    current = identity.actor.get()
+    profile_url = None
+    if current and not current.legacy:
+        profile_url = identity.setting("ISSUER").rstrip("/") + "/account/profile"
+    return templates.TemplateResponse(
+        request=request, name="index.html",
+        context={
+            "profile_url": profile_url,
+            "profile": current.profile if current else None,
+        },
+    )
 
 
 @app.get("/project/{project_id}", response_class=HTMLResponse)
 def editor(request: Request, project_id: str):
     project = get_project(project_id)
+    with db() as conn:
+        project["permission"] = identity.require(conn, project_id, "read")
+    if project["permission"] == "read":
+        target = f"/project/{project_id}/play"
+        if request.url.query:
+            target += "?" + request.url.query
+        return RedirectResponse(target, status_code=303)
     return templates.TemplateResponse(request=request, name="editor.html", context={"project": project})
 
 
 @app.get("/project/{project_id}/play", response_class=HTMLResponse)
 def player(request: Request, project_id: str):
     project = get_project(project_id)
+    with db() as conn:
+        project["permission"] = identity.require(conn, project_id, "read")
     return templates.TemplateResponse(request=request, name="player.html", context={"project": project})
 
 
@@ -1544,14 +1659,20 @@ def api_config():
 @app.get("/api/projects")
 def api_projects():
     with db() as conn:
+        current = identity.actor.get()
+        unrestricted = current is None or current.legacy
+        uid = current.user_id if current else identity.legacy_owner()
         rows = conn.execute(
             """
-            SELECT p.*, COUNT(pg.id) AS page_count
+            SELECT p.*, COUNT(pg.id) AS page_count,
+                   CASE WHEN ? OR p.owner_user_id = ? THEN 'owner' ELSE m.permission END AS permission
             FROM projects p
+            LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
             LEFT JOIN pages pg ON pg.project_id = p.id
+            WHERE ? OR p.owner_user_id = ? OR m.user_id IS NOT NULL
             GROUP BY p.id
             ORDER BY p.created_at DESC
-            """
+            """, (unrestricted, uid, uid, unrestricted, uid)
         ).fetchall()
     return [row_to_dict(r) for r in rows]
 
@@ -1561,7 +1682,7 @@ def api_create_project(payload: ProjectCreate):
     name = clean_name(payload.name, kind="Project")
     project_id = str(uuid.uuid4())
     with db() as conn:
-        conn.execute("INSERT INTO projects(id, name, created_at) VALUES (?, ?, ?)", (project_id, name, now_iso()))
+        conn.execute("INSERT INTO projects(id, name, created_at, owner_user_id) VALUES (?, ?, ?, ?)", (project_id, name, now_iso(), identity.owner_for_new_project()))
     return get_project(project_id)
 
 
@@ -1569,6 +1690,8 @@ def api_create_project(payload: ProjectCreate):
 def api_delete_project(project_id: str):
     get_project(project_id)
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        identity.require(conn, project_id, "owner")
         pages = [row_to_dict(r) for r in conn.execute("SELECT * FROM pages WHERE project_id = ?", (project_id,)).fetchall()]
         overlays = [
             row_to_dict(row)
@@ -1598,6 +1721,7 @@ def api_delete_project(project_id: str):
 def api_project(project_id: str):
     project = get_project(project_id)
     with db() as conn:
+        project["permission"] = identity.require(conn, project_id, "read")
         pages = conn.execute(
             "SELECT * FROM pages WHERE project_id = ? ORDER BY sort_order, created_at", (project_id,)
         ).fetchall()
@@ -1623,6 +1747,164 @@ def api_project(project_id: str):
     project["interactions"] = parsed
     project["overlays"] = [overlay_to_api(row_to_dict(row)) for row in overlays]
     return project
+
+
+class MemberUpdate(BaseModel):
+    permission: str
+    username: str | None = None
+
+
+class MemberTarget(BaseModel):
+    user_id: str
+    username: str | None = None
+    permission: str | None = None
+
+
+class MembersUpdate(BaseModel):
+    users: list[MemberTarget] = Field(min_length=1)
+    permission: str | None = None
+
+
+class UserLookup(BaseModel):
+    username: str
+
+
+class OwnerUpdate(BaseModel):
+    user_id: str
+    username: str
+
+
+def project_owner(conn: sqlite3.Connection, project_id: str) -> str:
+    identity.require(conn, project_id, "owner")
+    row = conn.execute("SELECT owner_user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Project not found")
+    return row["owner_user_id"]
+
+
+@app.get("/api/projects/{project_id}/members")
+def api_members(project_id: str):
+    with db() as conn:
+        conn.execute("BEGIN")
+        owner_id = project_owner(conn, project_id)
+        rows = conn.execute(
+            "SELECT user_id, permission FROM project_members WHERE project_id = ? ORDER BY user_id", (project_id,)
+        ).fetchall()
+    members = [{"user_id": owner_id, "permission": "owner"}, *map(row_to_dict, rows)]
+    current = identity.actor.get()
+    directory_available = True
+    for member in members:
+        uid = member["user_id"]
+        profile = current.profile if current and current.user_id == uid else None
+        if profile is None and directory_available:
+            try:
+                profile = identity.app_user_profile(uid)
+            except HTTPException:
+                directory_available = False
+        member["profile"] = profile
+    return members
+
+
+@app.post("/api/projects/{project_id}/members/lookup")
+def api_lookup_member(project_id: str, payload: UserLookup):
+    with db() as conn:
+        owner_id = project_owner(conn, project_id)
+    match = identity.find_app_user(payload.username)
+    if not match or match[0] == owner_id:
+        return None
+    uid, profile = match
+    return {"user_id": uid, "profile": profile}
+
+
+def set_project_members(project_id: str, users: list[MemberTarget], default_permission: str | None = None) -> list[str]:
+    targets: dict[str, tuple[str, str | None]] = {}
+    for user in users:
+        member_id = identity.user_id(user.user_id)
+        if member_id in targets:
+            raise HTTPException(400, "批量设置中包含重复用户")
+        permission = user.permission if user.permission is not None else default_permission
+        if permission not in {"read", "write"}:
+            raise HTTPException(400, "Permission must be read or write")
+        targets[member_id] = (permission, user.username)
+    if any(username is not None for _, username in targets.values()):
+        with db() as conn:
+            project_owner(conn, project_id)
+        for member_id, (_, username) in targets.items():
+            if username is not None:
+                identity.require_app_user(member_id, username)
+    current = identity.actor.get()
+    require_existing = current is not None and not current.legacy
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if project_owner(conn, project_id) in targets:
+            raise HTTPException(400, "Owner permission cannot be changed")
+        for member_id, (permission, username) in targets.items():
+            if username is None and require_existing:
+                changed = conn.execute(
+                    "UPDATE project_members SET permission = ? WHERE project_id = ? AND user_id = ?",
+                    (permission, project_id, member_id),
+                )
+                if not changed.rowcount:
+                    raise HTTPException(400, "请按完整用户名查找并选择用户")
+            else:
+                conn.execute(
+                    """INSERT INTO project_members(project_id, user_id, permission) VALUES (?, ?, ?)
+                       ON CONFLICT(project_id, user_id) DO UPDATE SET permission = excluded.permission""",
+                    (project_id, member_id, permission),
+                )
+    return list(targets)
+
+
+@app.put("/api/projects/{project_id}/members")
+def api_set_members(project_id: str, payload: MembersUpdate):
+    updated = set_project_members(project_id, payload.users, payload.permission)
+    return {"updated": len(updated)}
+
+
+@app.put("/api/projects/{project_id}/members/{member_id}")
+def api_set_member(project_id: str, member_id: str, payload: MemberUpdate):
+    target = MemberTarget(user_id=member_id, username=payload.username, permission=payload.permission)
+    updated = set_project_members(project_id, [target])
+    return {"user_id": updated[0], "permission": payload.permission}
+
+
+@app.delete("/api/projects/{project_id}/members/{member_id}")
+def api_remove_member(project_id: str, member_id: str):
+    member_id = identity.user_id(member_id)
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if member_id == project_owner(conn, project_id):
+            raise HTTPException(400, "Owner permission cannot be removed")
+        conn.execute("DELETE FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, member_id))
+    return {"ok": True}
+
+
+@app.put("/api/projects/{project_id}/owner")
+def api_transfer_project(project_id: str, payload: OwnerUpdate):
+    new_owner = identity.user_id(payload.user_id)
+    with db() as conn:
+        project_owner(conn, project_id)
+    identity.require_app_user(new_owner, payload.username)
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        old_owner = project_owner(conn, project_id)
+        if new_owner == old_owner:
+            raise HTTPException(400, "该用户已是项目拥有者")
+        conn.execute("UPDATE projects SET owner_user_id = ? WHERE id = ?", (new_owner, project_id))
+        conn.execute("DELETE FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, new_owner))
+        if old_owner != identity.LEGACY_OWNER:
+            conn.execute(
+                """INSERT INTO project_members(project_id, user_id, permission) VALUES (?, ?, 'write')
+                   ON CONFLICT(project_id, user_id) DO UPDATE SET permission = excluded.permission""",
+                (project_id, old_owner),
+            )
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def api_me():
+    current = identity.actor.get()
+    return {"user_id": current.user_id, "profile": current.profile}
 
 
 @app.put("/api/projects/{project_id}/pages/order")
@@ -2123,14 +2405,15 @@ def get_page_asset(page_id: str, relative_path: str) -> dict[str, Any]:
     return row_to_dict(row)
 
 
-def content_headers() -> dict[str, str]:
+def content_headers(token: str = "") -> dict[str, str]:
     return {
         "Accept-Ranges": "bytes",
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-        "Cache-Control": "private, max-age=3600",
+        "Cache-Control": "private, no-cache" if token.startswith("v2.") else "private, max-age=3600",
         "Cross-Origin-Resource-Policy": "cross-origin",
         "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "sandbox allow-scripts",
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -2188,7 +2471,7 @@ def overlay_asset_content(
     if not valid_content_token(f"overlay:{overlay_id}", token):
         raise HTTPException(403, "Content URL is invalid or expired")
     if request.method == "OPTIONS":
-        headers = content_headers()
+        headers = content_headers(token)
         headers.update(
             {
                 "Access-Control-Allow-Headers": "Range",
@@ -2203,7 +2486,7 @@ def overlay_asset_content(
         raise HTTPException(404, "Overlay asset not found")
     size = int(overlay["size_bytes"])
     media_type = str(overlay["media_type"])
-    headers = content_headers()
+    headers = content_headers(token)
     byte_range = parse_range_header(request.headers.get("range"), size)
 
     if overlay["storage_backend"] == "local":
@@ -2266,7 +2549,7 @@ def page_asset_content(
     if not valid_content_token(page_id, token):
         raise HTTPException(403, "Content URL is invalid or expired")
     if request.method == "OPTIONS":
-        headers = content_headers()
+        headers = content_headers(token)
         headers.update(
             {
                 "Access-Control-Allow-Headers": "Range",
@@ -2282,7 +2565,7 @@ def page_asset_content(
     asset = get_page_asset(page_id, relative_path)
     size = int(asset["size_bytes"])
     media_type = str(asset["media_type"])
-    headers = content_headers()
+    headers = content_headers(token)
     byte_range = parse_range_header(request.headers.get("range"), size)
 
     if page["storage_backend"] == "local":
