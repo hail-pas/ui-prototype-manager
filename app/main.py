@@ -1599,10 +1599,13 @@ def signed_out(request: Request):
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     current = identity.actor.get()
+    profile_url = None
+    if current and not current.legacy:
+        profile_url = identity.setting("ISSUER").rstrip("/") + "/account/profile"
     return templates.TemplateResponse(
         request=request, name="index.html",
         context={
-            "signed_in_with_pero": bool(current and not current.legacy),
+            "profile_url": profile_url,
             "profile": current.profile if current else None,
         },
     )

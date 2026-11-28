@@ -5,16 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>UI Prototype Manager</title>
   <link rel="stylesheet" href="/static/app.css" />
-  <link rel="stylesheet" href="/static/project-members.css?v=20261127-owner-transfer" />
+  <link rel="stylesheet" href="/static/project-members.css?v=20261128-profile-link" />
 </head>
 <body class="home-body">
   <main class="home-shell">
     <header class="home-header">
       <div><div class="eyebrow">LOCAL PROTOTYPE TOOL</div><h1>UI Prototype Manager</h1><p>上传 HTML / 图片页面，配置点击跳转并直接预览。</p></div>
       <div class="home-actions">
-        {% if signed_in_with_pero %}
-        <span id="currentUser" class="member-identity" title="当前账号">
-          {% set display_name = (profile.nickname or profile.username) if profile else '当前账号' %}
+        {% if profile_url %}
+        {% set display_name = (profile.nickname or profile.username) if profile else '当前账号' %}
+        <a id="currentUser" class="member-identity" href="{{ profile_url }}"
+           title="前往 Pero 个人中心" aria-label="{{ display_name }}，前往 Pero 个人中心">
           <span class="member-avatar" aria-hidden="true">
             {{ display_name[0]|upper }}
             {% if profile and profile.avatar_url %}<img src="{{ profile.avatar_url }}" alt="" referrerpolicy="no-referrer" />{% endif %}
@@ -23,7 +24,7 @@
             <strong>{{ display_name }}</strong>
             {% if profile and profile.nickname and profile.nickname != profile.username %}<span>@{{ profile.username }}</span>{% endif %}
           </span>
-        </span>
+        </a>
         {% endif %}
         <a class="ghost-btn" href="/logout">退出登录</a>
         <button id="newProjectBtn" class="primary-btn">＋ 新建项目</button>

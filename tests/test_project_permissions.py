@@ -227,6 +227,7 @@ class ProjectPermissionsTests(unittest.TestCase):
         with patch.dict(os.environ, {"UIPM_PERO_CLIENT_ID": "uipm", "UIPM_PERO_CLIENT_SECRET": "secret"}), \
                 patch.object(identity, "post", side_effect=pero), patch.object(identity, "verify", return_value=owner) as verify:
             home = self.http("/", cookies=cookie)[2].decode()
+            self.assertIn('<a id="currentUser" class="member-identity" href="https://pero.example/account/profile"', home)
             for label in ("项目拥有者", "@owner", "https://img.example/owner.png"):
                 self.assertIn(label, home)
             self.assertNotIn(OWNER, home)
@@ -272,6 +273,9 @@ class ProjectPermissionsTests(unittest.TestCase):
         token = main.create_token()
         cookie = f"{main.TOKEN_COOKIE}={token}"
         with patch.object(identity, "verify", side_effect=HTTPException(503, "Pero unavailable")) as verify:
+            status, _, home = self.http("/", cookies=cookie)
+            self.assertEqual(status, 200)
+            self.assertNotIn(b'id="currentUser"', home)
             self.assertEqual(self.http(f"/api/projects/{other_project}", cookies=cookie)[0], 200)
             self.assertEqual(self.http(f"/api/projects/{other_project}", extra_headers=[(b"authorization", f"Bearer {token}".encode())])[0], 200)
             # Legacy requests did not enforce Origin; this is intentionally preserved.
